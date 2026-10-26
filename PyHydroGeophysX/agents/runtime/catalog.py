@@ -1265,8 +1265,13 @@ register(Tool(
     name="convert_water_content",
     description="Convert the recovered resistivity to volumetric water content "
                 "for every survey, propagating petrophysical uncertainty by "
-                "Monte Carlo. Required whenever the request asks about water "
-                "content, moisture or saturation.",
+                "Monte Carlo. A value the request gives is drawn from a normal "
+                "distribution around it (standard deviation 5% of the value, "
+                "0.5% for rho_sat); a range is drawn about its midpoint with a "
+                "quarter of its width as standard deviation; a parameter not "
+                "given gets a default with a wide spread. The report states the "
+                "ranges drawn. No temperature correction. Required whenever the "
+                "request asks about water content, moisture or saturation.",
     handler=_convert_water_content,
     # Evaluation, not just the inversion. `evaluate_inversion` may retry with
     # adjusted regularization and *replace* the model; a conversion that ran
