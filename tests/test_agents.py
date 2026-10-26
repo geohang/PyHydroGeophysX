@@ -359,6 +359,46 @@ def test_an_incomplete_request_still_converts_and_says_what_it_filled_in(
     assert any(said in warning for warning in ctx.warnings), ctx.warnings
 
 
+def test_a_range_the_request_reader_writes_as_min_max_stays_the_users():
+    # The reader wrote "rho_sat 400-700 ohm-m" as {"min": 400, "max": 700}; the
+    # stated-value check found no number in that and dropped all three ranges,
+    # so a run handed over from step by step delivered no water content.
+    from PyHydroGeophysX.agents.context_input_agent import drop_unstated_petrophysics
+
+    config = {"petrophysical_params": {"rho_sat": {"min": 400, "max": 700, "units": "ohm-m"},
+                                       "porosity": {"low": 0.3, "high": 0.45},
+                                       "n": {"value": 1.3}}}
+    assert drop_unstated_petrophysics(config, "rho_sat 400–700 ohm-m, porosity 0.30–0.45, n 1.3") == []
+    assert config["petrophysical_params"] == {"rho_sat": [400, 700], "porosity": [0.3, 0.45],
+                                              "n": 1.3}
+
+
+def test_the_report_quotes_the_users_words_not_the_attached_context(tmp_path):
+    # A request sent from the chat carries the attached files and fenced
+    # reference excerpts after it; the report quoted all of it as "the request".
+    from PyHydroGeophysX.agents.assistants.aquah.workflow import run
+
+    seen = {}
+
+    class Reader:
+        def __init__(self, **_):
+            pass
+
+        def parse_request(self, request, available_data=None):
+            seen["read"] = request
+            return {"data_file": "line1.ohm"}
+
+    def workflow(config, *args, **kwargs):
+        seen["quoted"] = config["user_request"]
+        return {"status": "success"}, [], "", {}
+
+    context = "Attached files:\nchat_reference: notes.txt\n<<<DATA an excerpt\nnotes\nDATA>>>"
+    run({"request": "Invert line1.ohm\n\n" + context, "request_as_asked": "Invert line1.ohm",
+         "output_dir": str(tmp_path)}, lambda *a, **k: None,
+        context_factory=Reader, run_fn=workflow)
+    assert seen["quoted"] == "Invert line1.ohm" and context in seen["read"]
+
+
 def test_a_failed_conversion_is_reported_as_failed_not_as_not_requested(tmp_path):
     from PyHydroGeophysX.agents.report_agent import ReportAgent
     from PyHydroGeophysX.agents.runtime import catalog
@@ -410,6 +450,14 @@ def test_water_content_always_states_its_uncertainty_and_whose_parameters(tmp_pa
 
     ctx, _ = convert({"petrophysical_params": {"rho_sat": 541}})
     assert any("saturation exponent n and porosity were not given" in w for w in ctx.warnings)
+
+    # A full rho_sat relationship draws no surface conductivity it was not given,
+    # so the estimate centres on porosity * (rho_sat / rho)^(1/n).
+    ctx, _ = convert({"petrophysical_params": {"rho_sat": 541, "porosity": 0.37, "n": 1.24}})
+    step = ctx.get("water_content")[0]
+    np.testing.assert_allclose(step["params_used"][0]["sigma_sur"], 0.0)
+    np.testing.assert_allclose(np.ravel(step["water_content_mean"]),
+                               np.clip(0.37 * (541 / model) ** (1 / 1.24), 0, 0.37), rtol=0.1)
 
     ctx, summary = convert({"petrophysical_params": {"m": 1.6, "n": 2.0, "porosity": 0.35,
                                                      "rho_fluid": 25}})
@@ -810,3 +858,134 @@ def test_an_assistant_runs_its_own_tools_to_its_own_final_product(tmp_path, monk
     assert result["status"] == "success"
     assert result["report_files"] == {"report_markdown": "report.md"}
     assert result["interpretation"] == "Group 5 is the primary target."
+
+
+def test_the_weather_is_lined_up_with_each_survey_and_set_against_its_water_content():
+    # Each survey gets the weather since the previous survey's day, up to the
+    # day before its own; the first, the 30 days before it.
+    pytest.importorskip("scipy")
+    import pandas as pd
+
+    from PyHydroGeophysX.agents._weather_comparison import compare_weather
+    from PyHydroGeophysX.agents.report_agent import ReportAgent
+
+    days = pd.date_range("2018-01-01", "2018-03-31")
+    # Precipitation on day i is i mm, so an interval's total names its days.
+    daily = pd.DataFrame({"prcp": np.arange(len(days), dtype=float), "pet": 1.0, "tmin": -2.0,
+                          "tmax": np.where(days < "2018-02-15", -1.0, 6.0)}, index=days)
+    stamps = ["2018-02-05 08:17", "2018-02-20 14:00", "2018-03-10 08:17", "2018-03-25 08:17"]
+    # Per-draw section means sharing one parameter error across the surveys.
+    shared = np.linspace(-0.02, 0.02, 9)
+    out = compare_weather({"climate_data": daily, "metadata": {"source": "test"}}, stamps,
+                          water_content=[np.full(3, v) for v in (0.20, 0.22, 0.21, 0.25)],
+                          water_content_sd=[np.full(3, 0.01)] * 4,
+                          water_content_draws=[v + shared * (1 + k / 10) for k, v in
+                                               enumerate((0.20, 0.22, 0.21, 0.25))])
+    table = out["table"]
+    assert table["days"].tolist() == [30, 15, 18, 15]
+    assert table["prcp_mm"].tolist() == [sum(range(5, 35)), sum(range(35, 50)),
+                                         sum(range(50, 68)), sum(range(68, 83))]
+    assert table["frost_days"].tolist() == [30, 10, 0, 0]
+    np.testing.assert_allclose(table["tmean_7d_c"], [-1.5, 1.0, 2.0, 2.0])
+    np.testing.assert_allclose(table["water_content_change"], [0, 0.02, 0.01, 0.05], atol=1e-12)
+    # A change carries the spread of the paired differences, not of a level.
+    np.testing.assert_allclose(table["water_content_change_sd"], np.std(shared) * np.array(
+        [0, 0.1, 0.2, 0.3]), atol=1e-12)
+    # A day with a mean below 0 degC in the week before: the first two surveys.
+    assert table["after_frost"].tolist() == [True, True, False, False]
+    assert out["after_frost"] == ["2018-02-05", "2018-02-20"]
+    # Three intervals: a rank correlation, but too few to test.
+    assert out["correlations"][0]["rho"] == pytest.approx(0.5)
+    assert out["correlations"][0]["critical"] is None
+    section = ReportAgent._weather_comparison_section(out)
+    assert "| 1 | 2018-02-05 | 30 | 585 |" in section and "too few intervals" in section
+
+
+def test_weather_the_request_asked_to_compare_is_compared_or_named_as_not_delivered(tmp_path):
+    from PyHydroGeophysX.agents.report_agent import ReportAgent
+    from PyHydroGeophysX.agents.runtime import catalog
+    from PyHydroGeophysX.agents.runtime.context import RunContext
+    from PyHydroGeophysX.agents.runtime.controller import route_ahead
+
+    config = {"time_lapse_files": ["20180205_0817.Data", "20180220_1400.Data"],
+              "user_request": "invert the surveys and compare the changes with rainfall",
+              "climate_config": {"coords": [-106.21, 41.35], "dates": ["2018-02-01", "2018-02-28"]}}
+    route = [step["tool"] for step in route_ahead(RunContext("x", dict(config), str(tmp_path)))]
+    assert route.index("fetch_climate") < route.index("compare_weather") < route.index("write_report")
+
+    # Retrieved and not compared is a missing product, with its reason, and the
+    # findings do not point to a correlation that was never computed.
+    ctx = RunContext("x", dict(config), str(tmp_path))
+    ctx.put("climate_data", {"metadata": {}})
+    _ = ctx.begin("compare_weather", description="Compare with weather")
+    ctx.finish(status="failed", error="ValueError: the survey times are not known")
+    items = catalog.not_delivered_items(ctx, {"climate_data": {"metadata": {}},
+                                              "weather_comparison": None})
+    assert ("Comparison with the weather", "the survey times are not known") in items
+    # A step the controller left out that serves nothing the request asked for
+    # (a fusion of methods, with one method) is not a missing product.
+    ctx.config["request_methods"] = {"fusion": False}
+    _ = ctx.begin("fuse_methods", description="Fuse methods")
+    ctx.finish(status="skipped", error="Left out by AQUAH: only ERT is available")
+    assert "Fuse methods" not in [what for what, _ in catalog.not_delivered_items(
+        ctx, {"climate_data": {"metadata": {}}, "weather_comparison": None})]
+    findings = ReportAgent()._timelapse_key_findings(
+        {}, {"metadata": {}}, {}, config, weather_missing="the survey times are not known")
+    assert "retrieved but not compared" in findings and "correlation section" not in findings
+
+
+def test_water_content_changes_carry_paired_uncertainty_and_capped_cells_are_counted(tmp_path):
+    # Two surveys converted with one seed: each draw has the same parameters in
+    # both, so the uncertainty of a change is far below that of either level and
+    # the report compares changes with it only. A cell below rho_sat gives a
+    # saturation above 1, capped, and is counted for the geophysicist's review.
+    from PyHydroGeophysX.agents._decisions import ert_decisions, paired_changes
+    from PyHydroGeophysX.agents.petrophysics_agent import PetrophysicsAgent
+    from PyHydroGeophysX.agents.report_agent import ReportAgent
+
+    agent = PetrophysicsAgent(api_key=None)
+    steps = [dict(agent.execute({
+        "resistivity_model": np.array(rho, dtype=float), "cell_markers": np.zeros(4),
+        "petrophysical_params": {"rho_sat": 100.0, "porosity": 0.3, "n": 2.0},
+        "n_realizations": 50, "seed": 7, "output_dir": str(tmp_path / f"t{k}")}))
+        for k, rho in enumerate(([50, 200, 400, 800], [60, 180, 380, 800]))]
+    assert [s["saturation_capped"]["cells"] for s in steps] == [[1], [1]]
+    assert steps[0]["saturation_capped"]["fraction"] == [0.25]
+    change = paired_changes(steps, ["2018-01-01", "2018-02-01"])[1]
+    draws = [np.asarray(s["section_mean_draws"]).ravel() for s in steps]
+    assert change["change"] == pytest.approx(np.mean(draws[1] - draws[0]))
+    assert change["paired_sd"] == pytest.approx(np.std(draws[1] - draws[0]))
+    assert change["paired_sd"] < change["level_sd"] / 5
+    results = {"time_lapse_water_content": steps}
+    section = ReportAgent()._generate_timelapse_water_content_section(results)
+    assert "Paired-draw sd" in section and "uncertainty on a single value" not in section
+    decisions = " ".join(ert_decisions({**results, "saturation_capped": {
+        "any": True, "surveys": [{"survey": 1, "cells": 1, "n_cells": 4, "fraction": 0.25}],
+        "min_fraction": 0.25, "max_fraction": 0.25}}))
+    assert "calls no change resolved" in decisions and "25.0% of the cells" in decisions
+
+
+def test_a_series_mixing_measured_and_default_errors_is_inverted_with_one_error_model(tmp_path):
+    # A survey with reciprocals (1-2 % measured) beside surveys at a 5 % default
+    # weighed about 25 times as much per reading in the time-lapse misfit.
+    from PyHydroGeophysX.agents.ert_inversion_agent import (
+        harmonize_survey_errors, read_survey_errors, write_survey_errors)
+
+    head = "4\n# x y z\n0 0 0\n1 0 0\n2 0 0\n3 0 0\n3\n# a b m n r rhoa k err\n"
+    files = []
+    for index, errors in enumerate(([0.05] * 3, [0.01, 0.08, 0.02])):
+        path = tmp_path / f"tl_data_{index:03d}.dat"
+        path.write_text(head + "".join(f"1 2 3 4 0.5 3.1 6.28 {e}\n" for e in errors),
+                        encoding="utf-8")
+        files.append(path)
+    errors, record = harmonize_survey_errors([read_survey_errors(f) for f in files], 0.05)
+    for path, values in zip(files, errors):
+        write_survey_errors(path, values)
+    assert record["harmonized"] and record["measured"] == [2] and record["floor"] == 0.05
+    np.testing.assert_allclose(read_survey_errors(files[0]), [0.05] * 3)
+    np.testing.assert_allclose(read_survey_errors(files[1]), [0.05, 0.08, 0.05])
+    lines = files[1].read_text(encoding="utf-8").splitlines()
+    assert lines[:8] == head.splitlines()
+    assert all(line.split()[:7] == "1 2 3 4 0.5 3.1 6.28".split() for line in lines[8:])
+    # A series of one kind is left as it is.
+    assert not harmonize_survey_errors([np.full(3, 0.05)] * 2, 0.05)[1]["harmonized"]

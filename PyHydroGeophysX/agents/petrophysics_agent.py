@@ -259,14 +259,26 @@ different geological materials and quantify uncertainties."""
             
             saturation_mean = np.mean(saturation_all, axis=0)
             saturation_std = np.std(saturation_all, axis=0)
-            
+
+            # Where the relation gives a saturation of 1 or more it is capped at
+            # 1: the relation does not fit the resistivity there. The share of
+            # draws capped, per cell and time.
+            capped_share = np.mean(np.asarray(saturation_all) >= 1.0, axis=0)
+            capped_cells = capped_share >= 0.5
+            # The section mean of every draw. Another survey converted with
+            # the same seed draws the same parameters, so the difference of two
+            # surveys' draws is the change with its paired uncertainty.
+            section_mean_draws = np.nanmean(np.asarray(water_content_all), axis=1)
+
             self._log_execution("Monte Carlo simulation completed")
-            
+
             # Save results
             np.save(os.path.join(output_dir, 'water_content_mean.npy'), water_content_mean)
             np.save(os.path.join(output_dir, 'water_content_std.npy'), water_content_std)
             np.save(os.path.join(output_dir, 'saturation_mean.npy'), saturation_mean)
             np.save(os.path.join(output_dir, 'saturation_std.npy'), saturation_std)
+            np.save(os.path.join(output_dir, 'saturation_capped_share.npy'), capped_share)
+            np.save(os.path.join(output_dir, 'section_mean_draws.npy'), section_mean_draws)
             
             self._log_execution("Results saved to disk")
             
@@ -306,6 +318,17 @@ different geological materials and quantify uncertainties."""
                 'water_content_p90': water_content_p90,
                 'saturation_mean': saturation_mean,
                 'saturation_std': saturation_std,
+                # Cells whose saturation is capped at 1 in at least half the
+                # draws, per time step, and the share of all values capped.
+                'saturation_capped': {
+                    'cells': [int(n) for n in capped_cells.sum(axis=0)],
+                    'n_cells': int(n_cells),
+                    'fraction': [float(f) for f in capped_cells.mean(axis=0)],
+                    'value_fraction': float(capped_share.mean()),
+                    'seed': seed,
+                },
+                'section_mean_draws': section_mean_draws,
+                'seed': seed,
                 'cell_markers': cell_markers,  # Include the markers used for layer-specific analysis
                 # Recorded so the report can say how the section was divided, and
                 # why, rather than leaving it to be inferred from a log line.
@@ -620,6 +643,7 @@ different geological materials and quantify uncertainties."""
                 n_val = value('n', base['n']['mean'], 0.3)
                 m_val = value('m', base['m']['mean'], 0.3)
                 rho_sat_given = petrophysical_params.get('rho_sat')
+                sigma_sur_given = petrophysical_params.get('sigma_sur')
 
                 # When rho_sat is provided, use it directly instead of calculating via m
                 # With zero surface conductivity, S = (rho_sat / rho)^(1/n).
@@ -627,9 +651,16 @@ different geological materials and quantify uncertainties."""
                     # Heuristic prior: use one tenth of the generic relative
                     # uncertainty for a supplied rho_sat; this is not a measured error.
                     rho_sat_val = _distribution_of(rho_sat_given, 100.0, scale * 0.1, 0.0)
+                    # A saturated resistivity already holds the surface conduction
+                    # at saturation; the regolith default (0.005 S/m) added on top
+                    # outweighed the bulk conductivity of resistive ground and
+                    # drove the water content towards zero.
+                    sigma_sur_val = (_distribution_of(sigma_sur_given, 0.0, scale, 0.0)
+                                     if sigma_sur_given is not None
+                                     else {'mean': 0.0, 'std': 0.0})
                     layer_params[int(layer_id)] = {
                         'n': n_val,
-                        'sigma_sur': base['sigma_sur'].copy(),
+                        'sigma_sur': sigma_sur_val,
                         'porosity': porosity_val,
                         'rho_sat': rho_sat_val,  # Use rho_sat directly
                         'use_rho_sat': True  # Flag to use rho_sat instead of m

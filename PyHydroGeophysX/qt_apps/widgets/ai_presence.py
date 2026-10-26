@@ -993,8 +993,29 @@ class AgentTimeline(QScrollArea):
             self.verticalScrollBar().setValue(high)
 
 
+def gist(text: str, limit: int = 300) -> str:
+    """The first paragraph of ``text``, cut at a word near ``limit`` characters.
+
+    >>> gist("Loaded 5 surveys.\\n\\n# Procedure\\nstep one")
+    'Loaded 5 surveys. …'
+    >>> gist("short\\nand whole")
+    'short and whole'
+    """
+    paragraphs = str(text or "").strip().split("\n\n", 1)
+    first = paragraphs[0].replace("\n", " ").strip()
+    if len(first) > limit:
+        return first[:limit].rsplit(" ", 1)[0].rstrip(" ,;:") + " …"
+    return first + (" …" if len(paragraphs) > 1 and paragraphs[1].strip() else "")
+
+
 class AgentHeader(_Card):
-    """The Workflow page's banner while an assistant runs: orb, what it is doing, clock."""
+    """The Workflow page's banner while an assistant runs: orb, what it is doing, clock.
+
+    The banner sits outside any scroll area, so its detail is the gist of what
+    the step said; the whole of it is on the step's card in the timeline. Shown
+    uncut, a step that read a written procedure set the page's minimum height
+    to the procedure's length and pushed the window off the screen.
+    """
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -1032,7 +1053,9 @@ class AgentHeader(_Card):
         self.headline.setText(headline)
         self.headline.set_shimmer(state in _BUSY, tone=STATE_TONE.get(state, "text"))
         if detail is not None:
-            self.detail.type_text(detail)
+            shown = gist(detail)
+            self.detail.type_text(shown)
+            self.detail.setToolTip(str(detail) if shown != str(detail or "").strip() else "")
         self.setVisible(True)
 
     def set_usage(self, tokens: int, cost_usd: float, calls: int = 0) -> None:

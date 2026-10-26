@@ -130,7 +130,10 @@ def run(payload, progress, *, context_factory=None, run_fn=None, events=None,
         except Exception as exc:  # noqa: BLE001 - see setback
             setback('Taking over the inversion finished in the studio', exc,
                     'and inverts the data itself')
-    config.update(user_request=request, output_dir=str(output))
+    # The report quotes this. A request sent from the chat carries the attached
+    # files and fenced reference excerpts after it, which are not the user's words.
+    config.update(user_request=str(payload.get('request_as_asked') or request).strip(),
+                  output_dir=str(output))
     if input_notes:
         config['input_notes'] = input_notes
         for note in input_notes:

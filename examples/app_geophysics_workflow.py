@@ -1810,7 +1810,7 @@ def render_header() -> None:
         'Developed by <a href="https://sites.google.com/view/hangchen" target="_blank">Hang Chen</a> · University of Iowa'
         f' · <a href="{AQUAH_PAPER_URL}" target="_blank">Paper</a>'
         ' | <a href="https://geohang.github.io/environmental-geophysics/" target="_blank">Course</a>'
-        ' · <a href="https://www.youtube.com/watch?v=d4lgs_hQqDo" target="_blank">▶ Video tutorial</a>'
+        ' · <a href="https://www.youtube.com/watch?v=_i0lMe0HhB4" target="_blank">▶ Video tutorial</a>'
         '</span>'
         '</div>',
         unsafe_allow_html=True,
@@ -1966,7 +1966,7 @@ def render_tutorial_tab(sidebar_state: Dict[str, Any]) -> None:
     st.markdown("### 2. Watch the latest Qt walkthrough")
     video_col, video_notes_col = st.columns([3, 2])
     with video_col:
-        st.video("https://www.youtube.com/watch?v=cSUEGBFGxrI&t=1s")
+        st.video("https://www.youtube.com/watch?v=CwxbQS3lLaA")
     with video_notes_col:
         with st.container(border=True):
             st.markdown("#### New interactive desktop workflow")
@@ -2001,11 +2001,14 @@ def render_tutorial_tab(sidebar_state: Dict[str, Any]) -> None:
         selected_tutorial, sidebar_state, can_launch_qt, launch_reason)
 
     with st.expander("More video tutorials", expanded=False):
-        vid_col1, vid_col2 = st.columns(2)
+        vid_col1, vid_col2, vid_col3 = st.columns(3)
         with vid_col1:
-            st.markdown("**Getting Started with the Web Workflow**")
-            st.video("https://www.youtube.com/watch?v=d4lgs_hQqDo")
+            st.markdown("**Time-lapse ERT to Water Content: Auto to Report**")
+            st.video("https://www.youtube.com/watch?v=_i0lMe0HhB4")
         with vid_col2:
+            st.markdown("**TEM Soundings to Resistivity Maps: Auto to Report**")
+            st.video("https://www.youtube.com/watch?v=2M1qsMgPLzY")
+        with vid_col3:
             st.markdown("**Hydro-to-Geophysics Workflow**")
             st.video("https://www.youtube.com/watch?v=1SuqL_JhiwI")
 

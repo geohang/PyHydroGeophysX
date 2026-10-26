@@ -171,30 +171,46 @@ See AQUAH in action
 -------------------
 
 AQUAH is the built-in assistant. It takes a goal in plain language, configures
-the workflow, runs it and reports back. It runs in the desktop application and
-in the browser, and both demos below show a complete workflow, not a mock-up.
+the workflow, runs it and reports back, in the desktop application and in the
+browser. The recordings below follow it in the Desktop Studio on field data,
+from the folder the instrument wrote to a report with uncertainty: five days of
+time-lapse ERT turned into soil water content, once in Auto to report and once
+step by step, and a TEM survey turned into resistivity maps. Each is a complete
+run, not a mock-up; :ref:`studio-demo-videos` describes them.
 
 .. raw:: html
 
    <div class="phgx-demos">
      <figure class="phgx-demo">
        <div class="setup-video">
-         <iframe src="https://www.youtube-nocookie.com/embed/cSUEGBFGxrI"
-           title="AQUAH running a workflow in the PyHydroGeophysX Desktop Studio"
+         <iframe src="https://www.youtube-nocookie.com/embed/_i0lMe0HhB4"
+           title="Agentic AI for time-lapse ERT: from field data to soil water content with uncertainty (Part 1)"
            loading="lazy" allow="fullscreen; picture-in-picture" allowfullscreen></iframe>
        </div>
-       <figcaption><strong>Desktop Studio.</strong> The assistant beside the
-       scientific modules, with step-by-step approval or a run straight through
-       to a report. <a href="agents/desktop_studio.html">Desktop guide</a></figcaption>
+       <figcaption><strong>Time-lapse ERT, Auto to report.</strong> Five daily
+       surveys of a hillslope inverted together and turned into water content
+       with Monte Carlo uncertainty; the assistant runs every step and writes
+       the report.</figcaption>
      </figure>
      <figure class="phgx-demo">
        <div class="setup-video">
-         <iframe src="https://www.youtube-nocookie.com/embed/d4lgs_hQqDo"
-           title="The PyHydroGeophysX web agent running a hydrogeophysical workflow"
+         <iframe src="https://www.youtube-nocookie.com/embed/CwxbQS3lLaA"
+           title="Agentic AI for time-lapse ERT: step by step, the AI asks you at each decision (Part 2)"
            loading="lazy" allow="fullscreen; picture-in-picture" allowfullscreen></iframe>
        </div>
-       <figcaption><strong>Web app.</strong> The same assistant in a browser, with
-       nothing to install. <a href="agents/webapp.html">Web app guide</a></figcaption>
+       <figcaption><strong>Time-lapse ERT, step by step.</strong> The same
+       surveys, with the assistant asking at each decision; generic and ranged
+       rock-physics values show what the uncertainty depends on.</figcaption>
+     </figure>
+     <figure class="phgx-demo">
+       <div class="setup-video">
+         <iframe src="https://www.youtube-nocookie.com/embed/2M1qsMgPLzY"
+           title="Agentic AI for TEM soundings: from a raw field folder to resistivity maps with uncertainty"
+           loading="lazy" allow="fullscreen; picture-in-picture" allowfullscreen></iframe>
+       </div>
+       <figcaption><strong>TEM soundings.</strong> 1013 soundings inverted with
+       lateral constraints and mapped at six depths, each map with its kriging
+       uncertainty.</figcaption>
      </figure>
    </div>
 

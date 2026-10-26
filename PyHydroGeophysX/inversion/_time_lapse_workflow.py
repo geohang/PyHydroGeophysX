@@ -11,7 +11,7 @@ raises ``BackendUnavailable``.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -91,6 +91,28 @@ DEFAULT_TL = {
     # shows that many, evenly spaced. 0 draws every step.
     "figure_max_panels": OVERVIEW_MAX_PANELS,
 }
+
+#: ADTLERT's resistivity bounds (ohm-m) when the caller gives none, from the
+#: paper branch's real-data time-lapse example.
+_ADTLERT_RHO_BOUNDS = (1.0, 1.0e5)
+
+
+def resistivity_bounds(engine: str, params: Optional[Dict[str, Any]] = None) -> Tuple[float, float]:
+    """``(rho_min, rho_max)`` in ohm-m that a run on ``engine`` holds its models to.
+
+    The ``rho_min`` and ``rho_max`` in ``params`` where given, otherwise the
+    engine's own: ``DEFAULT_TL``'s, or ADTLERT's wider ones. The studio's QC
+    starts its apparent-resistivity cap at ``rho_max``, as a reading far above
+    it cannot be fitted.
+
+    >>> resistivity_bounds("pyhydro"), resistivity_bounds("adtlert", {"rho_max": 3e4})
+    ((1.0, 10000.0), (1.0, 30000.0))
+    """
+    provided = dict(params or {})
+    low, high = (_ADTLERT_RHO_BOUNDS if str(engine).lower() == "adtlert"
+                 else (DEFAULT_TL["rho_min"], DEFAULT_TL["rho_max"]))
+    return float(provided.get("rho_min", low)), float(provided.get("rho_max", high))
+
 
 #: Above this many model unknowns (para cells x time steps) the dense
 #: Gauss-Newton matrices get large, so sparse/low-memory mode is auto-enabled
@@ -863,10 +885,7 @@ def run_timelapse_ert(
             p["window_size"] = 3
         if "max_iterations" not in provided:
             p["max_iterations"] = 5
-        if "rho_min" not in provided:
-            p["rho_min"] = 1.0
-        if "rho_max" not in provided:
-            p["rho_max"] = 1.0e5
+        p["rho_min"], p["rho_max"] = resistivity_bounds(engine, provided)
         if "para_depth" not in provided:
             p["para_depth"] = 90.0
         p["method"] = "cgls"  # maps to GPU CGLS for the CUDA-only backend

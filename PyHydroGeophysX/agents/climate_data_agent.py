@@ -266,7 +266,13 @@ class ClimateDataAgent(BaseAgent):
         try:
             payload = response.json()
         except ValueError:
-            payload = {}
+            payload = None
+        if not isinstance(payload, dict):
+            # A proxy page, a rate-limit notice or a cut-off body: say what came
+            # back, rather than "no days", which reads as a gap in the record.
+            kind = response.headers.get("Content-Type") or "no content type"
+            raise ValueError(f"Open-Meteo did not answer with JSON (status "
+                             f"{response.status_code}, {kind}): {response.text[:200]!r}")
         if response.status_code != 200 or payload.get("error"):
             reason = payload.get("reason") or response.text[:200]
             raise ValueError(f"Open-Meteo refused the request ({response.status_code}): {reason}")

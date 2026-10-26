@@ -111,7 +111,9 @@ Desktop support
 
 :doc:`Desktop Studio </agents/desktop_studio>` has an ERT module covering
 import, quality control, mesh generation, inversion and display, including the
-time-lapse series.
+time-lapse series. Two videos show the AQUAH assistant taking a five-day
+time-lapse series there from the raw files to water content with its
+uncertainty: :ref:`studio-demo-videos`.
 
 Python examples
 ---------------

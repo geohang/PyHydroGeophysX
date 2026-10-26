@@ -25,17 +25,9 @@ PyHydroGeophysX ships two interactive Streamlit applications:
 Geophysics Workflow App
 -----------------------
 
-Watch the browser-based agent walkthrough:
-
-.. raw:: html
-
-   <div class="setup-video">
-     <iframe src="https://www.youtube-nocookie.com/embed/d4lgs_hQqDo"
-       title="PyHydroGeophysX web agent walkthrough"
-       loading="lazy" allow="fullscreen; picture-in-picture" allowfullscreen></iframe>
-   </div>
-
-`Watch on YouTube <https://www.youtube.com/watch?v=d4lgs_hQqDo>`_.
+The assistant here is the same AQUAH as in the Desktop Studio. Recordings of it
+running complete workflows on field data, made in the studio, are under
+:ref:`studio-demo-videos`.
 
 Open the App
 ^^^^^^^^^^^^

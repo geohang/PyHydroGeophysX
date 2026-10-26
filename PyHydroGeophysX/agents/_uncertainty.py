@@ -103,8 +103,8 @@ def water_content_reliability(results: Dict[str, Any],
     else:
         verdict = (
             f"The mean uncertainty (+/-{typical:.3f}) is {ratio:.0%} of the range of "
-            f"the estimate, so contrasts across the section are resolved well enough "
-            f"to compare.")
+            f"the estimate, so the contrasts across the section are larger than this "
+            f"spread.")
     # What the Monte Carlo varied. A synthetic check with the truth known
     # (TL_measurements, day 330) found the parameters-only band too narrow
     # below a few metres and where coverage was low; drawing the inversion's
@@ -439,9 +439,9 @@ def draw_water_content(mesh: Any, means: Optional[Sequence[Any]], sigmas: Option
     """Water content and its standard deviation on the model mesh, survey by survey.
 
     One row of means and one of Monte Carlo standard deviations, each on a
-    colour scale shared by every survey: a difference between surveys smaller
-    than the standard deviation beside it is not resolved, and the two rows
-    together are what lets a reader see that. Either row may be omitted
+    colour scale shared by every survey. The standard deviation is that of
+    each level; a change between surveys has its own, smaller, paired-draw
+    uncertainty (``_decisions.paired_changes``). Either row may be omitted
     (``None``). A value per region rather than per cell is spread over the
     region's cells, as the report's figures do.
 

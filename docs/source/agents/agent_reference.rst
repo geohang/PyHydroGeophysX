@@ -473,13 +473,24 @@ ReportAgent
 **Report Sections**:
 
 1. Executive Summary
-2. Data Processing Summary
-3. Climate Data Summary (if available)
-4. Inversion Results
-5. Water Content Analysis
-6. Climate-Resistivity Analysis (if climate data available)
-7. Quality Assessment
-8. Conclusions & Recommendations
+2. Decisions for the geophysicist: what the computation does not settle,
+   apart from the computed results. For ERT, the section-mean water-content
+   changes with the standard deviation of their paired Monte Carlo draws
+   (parameters only, so no change is called resolved), the share of cells
+   where the petrophysical relation caps saturation at 1, and, with weather
+   data, the air-temperature range, the surveys after a day below 0 °C and the
+   soil-temperature record a correction needs. For TEM, the gate rule, the
+   depth of investigation (cells below it are grey in the sections) and a test
+   against independent data.
+3. Data Processing Summary
+4. Climate Data Summary (if available)
+5. Inversion Results
+6. Water Content Analysis
+7. Weather and the Surveys (when the request relates the surveys to the
+   weather): the weather of each interval between surveys beside the water
+   content, with rank correlations and the value each would need
+8. Quality Assessment
+9. Conclusions & Recommendations
 
 **Inputs**:
 
@@ -503,7 +514,8 @@ The entry point hands the parsed configuration to the controller in
 ``PyHydroGeophysX.agents.runtime``. Before each step the controller lists the
 tools whose inputs the run already holds (``load_ert_surveys``,
 ``fetch_climate``, ``invert_ert``, ``invert_time_lapse``,
-``evaluate_inversion``, ``convert_water_content``, ``pick_first_breaks``,
+``evaluate_inversion``, ``convert_water_content``, ``compare_weather``,
+``pick_first_breaks``,
 ``load_seismic_traveltimes``, ``invert_seismic``,
 ``evaluate_seismic_inversion``, ``extract_seismic_interfaces``,
 ``derive_structure``, ``fuse_methods``, ``load_tdem_data``, ``invert_tdem``,

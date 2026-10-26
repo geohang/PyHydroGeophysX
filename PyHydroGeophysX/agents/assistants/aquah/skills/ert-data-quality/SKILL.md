@@ -33,8 +33,9 @@ what each check found. Automatic run: `load_ert_surveys`. Studio ERT page:
    (power law fitted to the pairs, floor `reciprocal_error_floor` 0.01). The
    automatic run logs its "Export strategy:"; report it. If the file's errors
    and the reciprocal estimate disagree, show both; the user chooses.
-5. **QC filter** (`apply_filter`): rhoa 0-100000 ohm-m and `max_error` 20
-   (percent). "More checks": rhoa > 0, |V| >= 1e-5 V, |I| >= 1e-4 A, |k| <= 20 x
+5. **QC filter** (`apply_filter`): rhoa 0 to the model's upper bound (10000
+   ohm-m for in-house, E4D and R2/R3t time-lapse; 100000 for one survey and
+   ADTLERT time-lapse) and `max_error` 20 (percent). "More checks": rhoa > 0, |V| >= 1e-5 V, |I| >= 1e-4 A, |k| <= 20 x
    the file's median, contact resistance <= 30000 ohm, stacking spread <= 0.5
    and reciprocal error <= 0.05 (fractions; unpaired kept). A check without its
    field is "not applied". Report how many readings each check removed. Good:

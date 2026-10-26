@@ -28,7 +28,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from PyHydroGeophysX._internal.utils import parse_json_object as _parse_json_object
 
 #: Figure key -> the topic it belongs to and how to describe it. The keys are
-#: the ones the report agent stores in its ``vis_files`` mapping.
+#: the ones the report agent stores in its ``vis_files`` mapping. ``also``
+#: names further topics, comma-separated, that the figure answers as well.
 FIGURE_CATALOG: Dict[str, Dict[str, str]] = {
     "raw_apparent_resistivity": {
         "topic": "data",
@@ -66,15 +67,26 @@ FIGURE_CATALOG: Dict[str, Dict[str, str]] = {
     # the water content is, whatever the request named.
     "water_content_uncertainty": {
         "topic": "water_content",
+        "also": "uncertainty",
         "caption": "Standard deviation of the water-content estimate from the "
                    "Monte Carlo ensemble.",
     },
     "timelapse_water_content_uncertainty": {
         "topic": "water_content",
+        "also": "uncertainty",
         "caption": "Standard deviation of the water content in each survey from the "
-                   "Monte Carlo ensemble, on one colour scale from zero: a difference "
-                   "between surveys smaller than the standard deviation there is not "
-                   "resolved.",
+                   "Monte Carlo draws of the petrophysical parameters, on one colour "
+                   "scale from zero. It is the uncertainty of each level; the "
+                   "uncertainty of a change between surveys is the paired-draw "
+                   "standard deviation in the Water Content section.",
+    },
+    "weather_comparison": {
+        "topic": "climate",
+        "also": "water_content",
+        "caption": "Daily precipitation and mean air temperature over the monitoring "
+                   "period, the surveys marked (top), and the change in section-mean water "
+                   "content from the first survey, with error bars from the paired "
+                   "Monte Carlo draws of the petrophysical parameters (bottom).",
     },
     "climate_correlation": {
         "topic": "climate",
@@ -299,6 +311,9 @@ def plan_figures(available: Sequence[str], user_request: str = "",
     (['raw_apparent_resistivity'], ['baseline_resistivity'])
     >>> plan_figures([], topics={'topics': {'water_content'}, 'only_these': False})
     {'draw': [], 'omitted': [], 'missing': ['water_content']}
+    >>> plan_figures(['timelapse_water_content_uncertainty'],
+    ...              topics={'topics': {'uncertainty'}})['missing']   # it shows the spread
+    []
     """
     keys = [k for k in available if k]
     if topics is None and query is not None:
@@ -313,15 +328,19 @@ def plan_figures(available: Sequence[str], user_request: str = "",
     def topic_of(key: str) -> str:
         return FIGURE_CATALOG.get(key, {}).get("topic", "")
 
+    def topics_of(key: str) -> set:
+        entry = FIGURE_CATALOG.get(key, {})
+        return {topic_of(key), *filter(None, entry.get("also", "").split(","))}
+
     # The data as read are always shown, first: they are what every other
     # figure was fitted to, whatever the request wanted to see.
     data = [k for k in keys if topic_of(k) == ALWAYS_SHOWN]
     keys = [k for k in keys if topic_of(k) != ALWAYS_SHOWN]
-    requested = data + [k for k in keys if topic_of(k) in wanted]
-    others = [k for k in keys if topic_of(k) not in wanted]
+    requested = data + [k for k in keys if topics_of(k) & wanted]
+    others = [k for k in keys if not topics_of(k) & wanted]
     draw = requested + ([] if only else others)
     omitted = others if only else []
-    present = {topic_of(k) for k in keys + data}
+    present = set().union(*map(topics_of, keys + data))
     missing = sorted(t for t in wanted if t not in present)
     return {"draw": draw, "omitted": omitted, "missing": missing}
 

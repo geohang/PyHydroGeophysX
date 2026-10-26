@@ -124,6 +124,12 @@ _QC_DEFAULTS: Dict[str, Any] = {
     "max_reciprocal": 5.0,       # %; the usual reciprocal-error limit
 }
 
+#: The highest resistivity (ohm-m) a one-survey run's model may take, the top of
+#: ``run_ert_manager_inversion``'s ``model_constraints``. "Max ρa" starts at the
+#: top of the next run's range; a time-lapse run's comes from its engine
+#: (``resistivity_bounds``).
+_SINGLE_RHO_MAX = 1.0e5
+
 
 def _value_name(correction: Optional[Dict[str, Any]]) -> str:
     """Column name for exported resistivity: it says the temperature when corrected."""
@@ -721,7 +727,10 @@ class ERTProcessingModule(BaseModule):
         self._qc_average.toggled.connect(self._sync_error_rows)
         qform.addRow(self._qc_average)
         self._rmin = PlainDoubleSpinBox(); self._rmin.setRange(0.0, 1e6); self._rmin.setValue(0.0); self._rmin.setSuffix(" Ω·m")
-        self._rmax = PlainDoubleSpinBox(); self._rmax.setRange(1.0, 1e7); self._rmax.setValue(100000.0); self._rmax.setSuffix(" Ω·m")
+        self._rmax = PlainDoubleSpinBox(); self._rmax.setRange(1.0, 1e7); self._rmax.setValue(_SINGLE_RHO_MAX); self._rmax.setSuffix(" Ω·m")
+        # The cap the page set itself, which follows the run's model range
+        # until another is typed (_sync_rmax_default).
+        self._rmax_default = _SINGLE_RHO_MAX
         self._max_err = PlainDoubleSpinBox(); self._max_err.setRange(0.0, 100.0)
         self._max_err.setValue(_QC_DEFAULTS["max_error"]); self._max_err.setSuffix(" %")
         self._max_err.setToolTip(
@@ -896,6 +905,7 @@ class ERTProcessingModule(BaseModule):
         self._engine.currentIndexChanged.connect(self._on_engine_changed)
         self._engine.currentIndexChanged.connect(self._sync_mesh_engine)
         iform.addRow("Engine", self._engine)
+        self._sync_rmax_default()
         self._adtlert_status = QLabel()
         self._adtlert_status.setWordWrap(True)
         self._adtlert_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -1542,8 +1552,33 @@ class ERTProcessingModule(BaseModule):
         self._sync_mesh_engine()
         self._mesh_inputs_changed()
         self._sync_iteration_rows()
+        self._sync_rmax_default()
         # The Reciprocal errors tab shows the whole series in time-lapse mode.
         self._recip_inputs_changed()
+
+    def _sync_rmax_default(self) -> None:
+        """Start "Max ρa" at the highest resistivity the next run's model may take.
+
+        A reading far above it cannot be fitted and keeps χ² high. The
+        in-house, E4D and R2/R3t time-lapse runs stop at 10 000 Ω·m, a single
+        survey and ADTLERT's time-lapse at 100 000. A cap typed in, or set by
+        the assistant, stays.
+        """
+        timelapse = self._tl_mode.isChecked()
+        if timelapse:
+            from PyHydroGeophysX.inversion._time_lapse_workflow import resistivity_bounds
+
+            top = resistivity_bounds(str(self._engine.currentData()))[1]
+        else:
+            top = _SINGLE_RHO_MAX
+        if self._rmax.value() == self._rmax_default:
+            self._rmax.setValue(top)
+        self._rmax_default = top
+        run = "a time-lapse run on this engine" if timelapse else "a one-survey run"
+        self._rmax.setToolTip(
+            f"Apply filter drops readings above this. It starts at {top:,.0f} Ω·m, the "
+            f"highest resistivity {run} lets its model take: a reading far above it "
+            "cannot be fitted and keeps χ² high. A value you type stays.")
 
     def _sync_iteration_rows(self) -> None:
         """Show the iteration limits the next run obeys, and only those.
@@ -1577,6 +1612,7 @@ class ERTProcessingModule(BaseModule):
         e4d = self._engine.currentData() == "e4d"
         self._set_rows_visible(self._e4d_rows, e4d)
         self._sync_iteration_rows()
+        self._sync_rmax_default()
         if e4d:
             self._check_e4d()
         program = self._r2_program_name()
@@ -6890,7 +6926,11 @@ class ERTProcessingModule(BaseModule):
                           "max_reciprocal_error": "float (fraction)",
                           "average_reciprocal_pairs": "bool (optional)"},
                  "desc": ("Filter measurements by apparent resistivity range and max relative "
-                          "error (20 % unless set; 0 is off). average_reciprocal_pairs=true "
+                          "error (20 % unless set; 0 is off). The range starts at 0 to the "
+                          "highest resistivity the next run's model may take, as a reading "
+                          "far above it cannot be fitted: 10000 ohm-m for an in-house, E4D or "
+                          "R2/R3t time-lapse run, 100000 for one survey or ADTLERT's "
+                          "time-lapse. average_reciprocal_pairs=true "
                           "first averages each reading with its reciprocal into one reading "
                           "(mean resistance, the pair's difference as its error, never below "
                           "reciprocal_error_floor) - check 0, off by default, for data "
