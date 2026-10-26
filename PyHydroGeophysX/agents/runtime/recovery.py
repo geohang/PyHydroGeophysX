@@ -31,6 +31,7 @@ it changed, and whether that worked.
 
 import inspect
 import json
+import re
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -640,7 +641,7 @@ def script_fix(ctx: RunContext, tool: Any, error: str, plan: Dict[str, Any],
         samples=_samples(inputs), contract=scratch.SCRIPT_CONTRACT)
     purpose, code, problem = _write_script(ask, prompt)
     if problem:
-        return "failed", f"{head} A temporary script could not be written ({problem})."
+        return "failed", f"{head} No temporary script was offered: {_refusal(problem)}."
     purpose = purpose or plan.get("purpose") or ""
     who = str(ctx.settings.get("assistant_name") or "The assistant")
     record = _run_approved(
@@ -676,6 +677,34 @@ def script_fix(ctx: RunContext, tool: Any, error: str, plan: Dict[str, Any],
                       + f"; it is kept in {folder}. The step itself was not run again.")
 
 
+def _brief(task: str, limit: int = 120) -> str:
+    """The first sentence of a script's task, short enough to sit inside a sentence.
+
+    >>> _brief("Read the surveys without modifying data. Report each file.")
+    'read the surveys without modifying data'
+    """
+    first = re.split(r"(?<=[.;])\s", str(task).strip(), maxsplit=1)[0].rstrip(".;")
+    if len(first) > limit:
+        first = first[:limit].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+    return first[:1].lower() + first[1:]
+
+
+def _refusal(problem: str) -> str:
+    """Why a draft script was refused, said to the reader, not to the model that wrote it.
+
+    >>> _refusal("It is 9074 characters long; keep it under 6000 so it can be read before it runs.")
+    'at 9074 characters it was over the 6000-character limit for a script the user reads before it runs'
+    >>> _refusal("It imports os, which a temporary script may not use.")
+    'it imports os, which a temporary script may not use'
+    """
+    long = re.match(r"It is (\d+) characters long; keep it under (\d+)", str(problem))
+    if long:
+        return (f"at {long.group(1)} characters it was over the {long.group(2)}-character "
+                "limit for a script the user reads before it runs")
+    text = str(problem).strip().rstrip(".")
+    return text[:1].lower() + text[1:]
+
+
 def script_task(ctx: RunContext, task: str, ask: Optional[Callable[..., str]],
                 why: str = "") -> str:
     """A temporary script the controller asks for on its own initiative.
@@ -696,7 +725,8 @@ def script_task(ctx: RunContext, task: str, ask: Optional[Callable[..., str]],
     if problem:
         ctx.proposals.append({"key": key, "title": f"a temporary script to {task}",
                               "why": why, "accepted": False})
-        return f"A temporary script to {task} could not be written ({problem})."
+        return (f"A temporary script to {_brief(task)} was not offered to the user: "
+                f"{_refusal(problem)}.")
     who = str(ctx.settings.get("assistant_name") or "The assistant")
     record = _run_approved(ctx, f"{who} suggests a temporary script. Why: {why}",
                            purpose or task, code, inputs, "task", why or task, ask=ask)

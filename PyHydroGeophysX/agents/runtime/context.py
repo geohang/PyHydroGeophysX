@@ -81,6 +81,20 @@ class _Projected:
 PROJECTED = _Projected()
 
 
+def option_label(options: Optional[Iterable[Dict[str, Any]]], option_id: str) -> str:
+    """The words of the option a question's answer chose, not its id.
+
+    >>> option_label([{'id': 'opt0', 'label': 'Proceed (recommended)'}], 'opt0')
+    'Proceed (recommended)'
+    >>> option_label([], 'go')
+    'go'
+    """
+    for option in options or []:
+        if str(option.get("id", "")) == str(option_id):
+            return str(option.get("label") or option_id)
+    return str(option_id)
+
+
 class RunContext:
     """Everything one workflow run knows about itself.
 
@@ -229,7 +243,7 @@ class RunContext:
         if not callable(asker) or not valid:
             if valid:
                 self.note(f"Nobody was available to answer: {question} "
-                          f"Continued with '{fallback}'.")
+                          f"Continued with: {option_label(options, fallback)}.")
             return fallback
         try:
             answer = str(asker({"event": "question", "question": str(question),

@@ -749,8 +749,8 @@ def decisions(tdem: Mapping[str, Any], config: Optional[Mapping[str, Any]] = Non
         top, _ = _layer_depths(tdem, rho.shape[1] if rho.ndim == 2 else 0)
         base = float(top[-1]) if top is not None else None
         capped = int(np.count_nonzero(doi >= base - 1e-6)) if base else 0
-        reach = (f"; {capped} soundings reach the base of the model at {_length(base, unit)}, "
-                 "where the estimate stops" if capped else "")
+        reach = (f"; {capped} sounding{' reaches' if capped == 1 else 's reach'} the base of "
+                 f"the model at {_length(base, unit)}, where the estimate stops" if capped else "")
         items.append(f"**Depth of investigation.** Estimated per sounding from the model "
                      f"sensitivity: median {_length(np.median(doi), unit)}, "
                      f"{_length(doi.min(), unit)} to {_length(doi.max(), unit)}{reach}. Cells "
