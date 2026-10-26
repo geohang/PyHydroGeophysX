@@ -3,9 +3,10 @@
 A computed number and a judgement the computation cannot make are different
 things, and a report that mixes them leaves the reader to sort one from the
 other. Every report therefore has a section, "Decisions for the geophysicist",
-apart from the computed results, listing what this run could not settle: the
-uncertainty the changes were not tested against, where the petrophysical
-relation does not fit, what the temperature did. The survey reports of other
+apart from the computed results, listing what this run could not settle: an
+inversion the quality assessment did not pass, the uncertainty the changes were
+not tested against, where the petrophysical relation does not fit, what the
+temperature did. The survey reports of other
 methods (TEM) add their own items through the same section.
 """
 
@@ -32,6 +33,42 @@ def decisions_section(items: Sequence[str]) -> str:
         return ""
     lines = "\n".join(f"{number}. {item}" for number, item in enumerate(items, 1))
     return f"## {HEADING}\n\n{INTRO}\n\n{lines}\n"
+
+
+def quality_item(evaluation: Optional[Mapping[str, Any]], chi2_values: Any = None) -> str:
+    """An inversion the quality assessment did not pass: accepting it is a judgement.
+
+    Empty without a score, or when the assessment passed.
+
+    >>> item = quality_item({"status": "needs_review", "quality_score": 42.63,
+    ...                      "quality_threshold": 70}, [133.052, 4.0801])
+    >>> "42.6 out of 100, below the threshold of 70" in item and "4.08" in item
+    True
+    >>> quality_item({"status": "success", "quality_score": 81.0})
+    ''
+    """
+    from ._chi2 import chi2_history
+
+    evaluation = evaluation or {}
+    score = evaluation.get("quality_score")
+    if score is None or evaluation.get("status") == "success":
+        return ""
+    threshold = evaluation.get("quality_threshold")
+    if threshold is None:
+        outcome = "which does not pass the threshold configured for this workflow"
+    elif float(score) < float(threshold):
+        outcome = f"below the threshold of {float(threshold):g} configured for this workflow"
+    else:
+        outcome = (f"above the threshold of {float(threshold):g}, but the data fit or the "
+                   f"physical plausibility falls short of its own minimum")
+    history = chi2_history(chi2_values)
+    fit = (f" The final chi-squared is {history[-1]:.2f}, against a target of 1."
+           if history else "")
+    return (f"**Inversion quality.** The automated quality assessment scored the inversion "
+            f"{float(score):.1f} out of 100, {outcome}.{fit} The score is a heuristic built "
+            f"from four checks: data fit, model smoothness, physical plausibility and "
+            f"convergence. Whether to accept these models, or to change the data errors, the "
+            f"regularisation or the mesh and invert again, is the geophysicist's call.")
 
 
 def change_item(changes: Optional[Sequence[Mapping[str, Any]]],
@@ -135,8 +172,15 @@ def temperature_item(weather: Optional[Mapping[str, Any]]) -> str:
 
 
 def ert_decisions(results: Optional[Mapping[str, Any]],
-                  weather: Optional[Mapping[str, Any]] = None) -> List[str]:
-    """The items an ERT report hands to the geophysicist, in order."""
+                  weather: Optional[Mapping[str, Any]] = None,
+                  evaluation: Optional[Mapping[str, Any]] = None) -> List[str]:
+    """The items an ERT report hands to the geophysicist, in order.
+
+    ``evaluation`` is the ERT quality assessment; it counts only beside ERT
+    inversion results, as other methods are scored by other checks.
+    """
+    if not results:
+        evaluation = None
     results = results or {}
     steps = results.get("time_lapse_water_content") or []
     drawn = bool(results.get("inversion_uncertainty")) or bool(
@@ -145,6 +189,7 @@ def ert_decisions(results: Optional[Mapping[str, Any]],
     if not changes and len(steps) > 1:
         changes = paired_changes(steps)
     return [item for item in (
+        quality_item(evaluation, results.get("chi2_values")),
         change_item(changes, drawn),
         capped_item(results.get("saturation_capped"), len(steps) or 1),
         temperature_item(weather),

@@ -959,10 +959,18 @@ def test_water_content_changes_carry_paired_uncertainty_and_capped_cells_are_cou
     results = {"time_lapse_water_content": steps}
     section = ReportAgent()._generate_timelapse_water_content_section(results)
     assert "Paired-draw sd" in section and "uncertainty on a single value" not in section
-    decisions = " ".join(ert_decisions({**results, "saturation_capped": {
+    decisions = ert_decisions({**results, "chi2_values": [133.0, 4.08], "saturation_capped": {
         "any": True, "surveys": [{"survey": 1, "cells": 1, "n_cells": 4, "fraction": 0.25}],
-        "min_fraction": 0.25, "max_fraction": 0.25}}))
-    assert "calls no change resolved" in decisions and "25.0% of the cells" in decisions
+        "min_fraction": 0.25, "max_fraction": 0.25}},
+        evaluation={"status": "needs_review", "quality_score": 42.6, "quality_threshold": 70})
+    assert "calls no change resolved" in " ".join(decisions)
+    assert "25.0% of the cells" in " ".join(decisions)
+    # An inversion the quality assessment did not pass is a decision too, and the first.
+    assert decisions[0].startswith("**Inversion quality.**") and "below the threshold of 70" in \
+        decisions[0]
+    assert not ert_decisions(results, evaluation={"status": "success", "quality_score": 80.0})[
+        0].startswith("**Inversion quality.**")
+    assert ert_decisions(None, evaluation={"status": "needs_review", "quality_score": 40.0}) == []
 
 
 def test_a_series_mixing_measured_and_default_errors_is_inverted_with_one_error_model(tmp_path):

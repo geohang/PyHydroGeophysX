@@ -13,7 +13,7 @@ Before 1.0, minor releases may change the API.
 - **Assistants:** skills in the open Agent Skills format; Studio actions that set water-content layers and rock-physics values.
 - **AQUAH weather comparison:** a request that relates the surveys to the weather gets a `compare_weather` step: precipitation, reference evapotranspiration and frost days between surveys, air temperature before each, set against the water content in a table, a figure and a report section, with rank correlations and the value each would need.
 - **Examples and website:** `Ex_GPR_workflow`, and videos of AQUAH on field data.
-- **Reports: Decisions for the geophysicist.** ERT and survey (TEM) reports open with a section, apart from the computed results, listing what the run cannot settle: the uncertainty of the changes, cells where the petrophysical relation caps saturation at 1, the air temperature and the surveys after frost, and for TEM the gate rule, the depth of investigation and a test against independent data.
+- **Reports: Decisions for the geophysicist.** ERT and survey (TEM) reports open with a section, apart from the computed results, listing what the run cannot settle: an ERT inversion the quality assessment did not pass (its score, the threshold and the final chi-squared, with accepting or re-inverting left to the geophysicist), the uncertainty of the changes, cells where the petrophysical relation caps saturation at 1, the air temperature and the surveys after frost, and for TEM the gate rule, the depth of investigation and a test against independent data.
 
 ### Changed
 
