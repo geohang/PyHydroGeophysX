@@ -30,6 +30,10 @@ FIGURE_TAG = "T"
 #: Chi-squared above which a sounding is said to fit its data poorly.
 POOR_FIT_CHI2 = 3.0
 
+#: What becomes of the cells below a sounding's depth of investigation.
+BELOW_DOI = ("drawn grey in the sections, left out of the plan-view maps at that depth, "
+             "and excluded from every number in this report")
+
 #: Depth band edges (m) the model is summarised over, cut to the model's depth.
 DEPTH_BANDS_M = (0.0, 2.0, 5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 320.0)
 
@@ -197,8 +201,7 @@ def findings(tdem: Mapping[str, Any], config: Optional[Mapping[str, Any]] = None
     if doi.size:
         items.append(f"The median depth of investigation is {_length(np.median(doi), unit)} "
                      f"(range {_length(doi.min(), unit)} to {_length(doi.max(), unit)}); "
-                     "cells below it are blank in the figures and excluded from every "
-                     "number in this report.")
+                     f"cells below it are {BELOW_DOI}.")
     if tdem.get("water_content_mean") is not None:
         mean = _array(tdem, "water_content_mean")
         std = _array(tdem, "water_content_std")
@@ -283,11 +286,49 @@ def _data_rows(tdem: Mapping[str, Any], unit: str) -> List[Tuple[str, Any]]:
                      f"{int(counts.min())} at every sounding" if counts.min() == counts.max()
                      else f"median {int(np.median(counts))}, "
                           f"{int(counts.min())} to {int(counts.max())}"))
+    rule = gate_rule_text(tdem)
+    if rule:
+        rows.append(("Gate selection", rule))
     rel = (tdem.get("inversion_settings") or {}).get("rel_error")
     if rel is not None:
         rows.append(("Data errors", f"recorded stack errors, with a {100 * float(rel):.3g}% "
                                     "uniform error from the acquisition protocol"))
     return rows
+
+
+def gate_rule_text(tdem: Mapping[str, Any]) -> Optional[str]:
+    """The rule the reader applied to choose each sounding's gates, as a sentence.
+
+    >>> gate_rule_text({"gate_rule": {"use_flags": True, "project_flags": True,
+    ...                 "max_relative_std": None, "reject_negative": False}})[:46]
+    'Dummy values and gates at non-positive times w'
+    >>> "after the first gate" in gate_rule_text({"gate_rule": {"max_relative_std": 0.2,
+    ...     "gate_rejection": "truncate"}})
+    True
+    """
+    rule = tdem.get("gate_rule")
+    if not isinstance(rule, Mapping):
+        return None
+    removed = "Dummy values and gates at non-positive times were removed"
+    if rule.get("use_flags") and rule.get("project_flags"):
+        removed += ", and so were the gates the project's in-use flags mark as unused"
+    threshold = rule.get("max_relative_std")
+    if threshold is None:
+        noise = ("no noise threshold was applied, so no decay was cut short at a noisy gate "
+                 "and every other gate was inverted")
+    elif str(rule.get("gate_rejection", "truncate")) == "truncate":
+        noise = (f"each decay was cut after the first gate whose relative stack error "
+                 f"exceeds {100 * float(threshold):.3g}%")
+    else:
+        noise = (f"each gate whose relative stack error exceeds {100 * float(threshold):.3g}% "
+                 f"was removed")
+    sign = ("gates of negative sign were removed" if rule.get("reject_negative")
+            else "gates of negative sign were kept")
+    minimum = rule.get("min_gates_per_moment") or {}
+    least = (f"; a moment with fewer than "
+             + " or ".join(f"{int(n)} gates ({name})" for name, n in minimum.items())
+             + " was dropped") if minimum else ""
+    return f"{removed}; {noise}; {sign}{least}."
 
 
 def _inversion_rows(tdem: Mapping[str, Any], unit: str) -> List[Tuple[str, Any]]:
@@ -385,7 +426,7 @@ def results_section(tdem: Mapping[str, Any], unit: str = "m", level: str = "##")
         for band in bands:
             cells = band["cells"]
             rows.append([_band(band["top"], band["bottom"], unit),
-                         f"{100 * band['coverage']:.0f}%",
+                         _coverage(band["coverage"]),
                          f"{np.median(cells):.3g}" if cells.size else None,
                          (lambda p: f"{p[0]:.3g} - {p[1]:.3g}")(np.percentile(cells, [10, 90]))
                          if cells.size else None])
@@ -404,6 +445,17 @@ def results_section(tdem: Mapping[str, Any], unit: str = "m", level: str = "##")
                                 align=["left", "right"]))
     section += _map_section(tdem, unit, sub)
     return section
+
+
+def _coverage(share: float) -> str:
+    """A depth band's share of soundings, never a bare 0% for a band some resolve.
+
+    >>> _coverage(0.001), _coverage(0.86), _coverage(0.0)
+    ('<1%', '86%', '0%')
+    """
+    if 0 < share < 0.005:
+        return "<1%"
+    return f"{100 * share:.0f}%"
 
 
 def _map_section(tdem: Mapping[str, Any], unit: str, sub: str) -> str:
@@ -556,7 +608,7 @@ def figure_caption(tdem: Mapping[str, Any]) -> str:
     if tdem.get("survey"):
         return ("Resistivity sections, one per survey line, from the laterally "
                 "constrained inversion, on one colour scale. Cells below each sounding's "
-                "depth of investigation are blank. The sections are drawn against ground "
+                "depth of investigation are grey. The sections are drawn against ground "
                 "elevation where the soundings carry one, otherwise against depth.")
     return ("Recovered resistivity model (left), observed and predicted data (centre) "
             "and normalised residuals (right).")
@@ -630,7 +682,8 @@ def limitations(tdem: Mapping[str, Any]) -> List[str]:
                      "variogram is isotropic, so structure elongated along or across the lines "
                      "is not favoured, and with soundings far closer along a line than "
                      "between lines it is mostly fitted from along-line pairs.")
-    if (tdem.get("robust") or {}).get("enabled"):
+    robust = tdem.get("robust") or {}
+    if robust.get("enabled") and robust.get("downweighted") != 0:
         items.append("**Robust error weighting.** Gates the model could not explain were "
                      "given larger errors; such gates may carry real structure the 1D model "
                      "cannot represent.")
@@ -670,6 +723,44 @@ def recommendations(tdem: Mapping[str, Any], config: Optional[Mapping[str, Any]]
         items.append("**Calibrate the petrophysical relationship** with samples, logs or "
                      "soil-moisture measurements from the site; the generated parameters "
                      "are the largest contributor to the water-content uncertainty.")
+    return items
+
+
+def decisions(tdem: Mapping[str, Any], config: Optional[Mapping[str, Any]] = None,
+              unit: str = "m") -> List[str]:
+    """What the computation leaves to the geophysicist: the gate rule, the depth, a test."""
+    items = []
+    rule = gate_rule_text(tdem)
+    if rule:
+        counts = _array(tdem, "data_count_list")
+        counts = counts[counts > 0]
+        kept = (f" Each sounding kept {int(counts.min())} gates" if counts.size and
+                counts.min() == counts.max() else
+                f" A sounding kept {int(np.median(counts))} gates at the median "
+                f"({int(counts.min())} to {int(counts.max())})" if counts.size else "")
+        items.append(f"**Gate rule.** {rule}{kept + '.' if kept else ''} Which gates to "
+                     "trust (a noise threshold, the field flags, the sign of late gates) is "
+                     "the geophysicist's call; it sets how deep the data reach and what the "
+                     "deep model rests on.")
+    doi = _array(tdem, "doi")
+    doi = doi[np.isfinite(doi) & (doi > 0)]
+    if doi.size:
+        rho = model(tdem)
+        top, _ = _layer_depths(tdem, rho.shape[1] if rho.ndim == 2 else 0)
+        base = float(top[-1]) if top is not None else None
+        capped = int(np.count_nonzero(doi >= base - 1e-6)) if base else 0
+        reach = (f"; {capped} sounding{' reaches' if capped == 1 else 's reach'} the base of "
+                 f"the model at {_length(base, unit)}, where the estimate stops" if capped else "")
+        items.append(f"**Depth of investigation.** Estimated per sounding from the model "
+                     f"sensitivity: median {_length(np.median(doi), unit)}, "
+                     f"{_length(doi.min(), unit)} to {_length(doi.max(), unit)}{reach}. Cells "
+                     f"below it are {BELOW_DOI}. It is an estimate, not a hard limit, and the "
+                     "model just above it is the least certain; how deep to read the model is "
+                     "the geophysicist's call.")
+    items.append("**Independent data.** The models have not been tested against independent "
+                 "data. A borehole log (lithology, water level or an induction log) or another "
+                 "method over the same ground would show whether the layers and their depths "
+                 "are right; different layered models fit TEM data equally well.")
     return items
 
 

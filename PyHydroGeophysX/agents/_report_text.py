@@ -6,6 +6,7 @@ Lengths are shown in the unit the run's figures use
 from __future__ import annotations
 
 import os
+import re
 from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
@@ -120,3 +121,28 @@ def plural(count: int, noun: str, many: Optional[str] = None) -> str:
 def given(rows: Sequence[Sequence[Any]]) -> list:
     """The ``(label, value)`` rows that have a value to print."""
     return [row for row in rows if row[1] not in (None, "", "N/A")]
+
+
+#: A Markdown link to a file on the machine that wrote the text: a drive
+#: letter, an absolute path or file:// (not http, not a path in the report).
+_LOCAL_LINK = re.compile(r"\s*\(?\[([^\]]+)\]\((?:file:|[A-Za-z]:[\\/]|/)[^)]*\)\)?")
+
+
+def strip_local_links(text: str) -> str:
+    """Text a language model wrote, without links to files on the machine that ran it.
+
+    The assistant reads the package's own guides while it works and cites
+    them by their path there; in a report those links lead nowhere.
+
+    >>> strip_local_links("fit is good ([guide](C:/Users/x/doc.rst:541)). Next.")
+    'fit is good. Next.'
+    >>> strip_local_links("see [the site](https://example.org)")
+    'see [the site](https://example.org)'
+    """
+    def keep(match: "re.Match[str]") -> str:
+        whole = match.group(0)
+        # A parenthesised citation goes entirely; a link inside a sentence
+        # keeps its words.
+        return "" if whole.strip().startswith("(") else " " + match.group(1)
+
+    return _LOCAL_LINK.sub(keep, text)

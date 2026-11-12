@@ -14,6 +14,9 @@ import numpy as np
 from .base_agent import AgentResult, BaseAgent
 from PyHydroGeophysX.visualization.axis_units import set_length_axis
 
+#: Cells below a sounding's depth of investigation in the sections.
+BELOW_DOI_COLOR = '#D9D9D9'
+
 
 # ---------------------------------------------------------------------------
 # TDEMAgent
@@ -356,6 +359,8 @@ and can interpret conductivity structures in terms of geological and hydrologica
             'overrides': sorted(overrides),
             'robust': {key: (result.get('robust') or {}).get(key) for key in (
                 'enabled', 'downweighted', 'n_start', 'chi2_effective')},
+            # Which gates the reader kept: the rule the report states.
+            'gate_rule': self._gate_rule(geometry, path),
             'visualization_file': vis_file,
             'data_paths': data_paths,
             'output_dir': output_dir,
@@ -365,6 +370,18 @@ and can interpret conductivity structures in terms of geological and hydrologica
         self.results['interpretation'] = (self._interpret_survey(self.results)
                                           if self.llm_enabled else None)
         return self.results
+
+    @staticmethod
+    def _gate_rule(geometry: Dict[str, Any], path: str) -> Dict[str, Any]:
+        """The gate selection the survey was read with (``em1d.sounding_options``)."""
+        from PyHydroGeophysX.data_processing.em1d import sounding_options
+
+        options = sounding_options(geometry)
+        rule = {key: options[key] for key in (
+            'use_flags', 'max_relative_std', 'gate_rejection', 'reject_negative',
+            'min_gates_per_moment')}
+        rule['project_flags'] = Path(path).suffix.lower() == '.tiw' or Path(path).is_dir()
+        return rule
 
     @staticmethod
     def _project_read(path: str) -> str:
@@ -389,7 +406,7 @@ and can interpret conductivity structures in terms of geological and hydrologica
 
         Drawn against elevation where the stations carry one and against depth
         otherwise, in the unit ``input_data['figure_style']`` asks for. Cells
-        below a station's depth of investigation are left blank.
+        below a station's depth of investigation are drawn light grey.
         """
         import matplotlib.colors as mcolors
 
@@ -434,6 +451,12 @@ and can interpret conductivity structures in terms of geological and hydrologica
             image = ax.pcolormesh(np.broadcast_to(edges[None, :], depth_y.shape), depth_y,
                                   np.ma.masked_invalid(model[index].T), shading='flat',
                                   cmap=style.cmap_for('resistivity'), norm=norm)
+            # Below the depth of investigation: grey, not blank, so the
+            # reader sees where the model stops rather than empty paper.
+            below = np.ma.masked_where(np.isfinite(model[index].T), np.ones(model[index].T.shape))
+            ax.pcolormesh(np.broadcast_to(edges[None, :], depth_y.shape), depth_y, below,
+                          shading='flat', cmap=mcolors.ListedColormap([BELOW_DOI_COLOR]),
+                          vmin=0, vmax=2)
             # The survey's own path distance, which runs on from line to line.
             set_section_axes(ax, surface=surface if elevated else np.zeros(1),
                              unit=style.length_unit, xlabel='Distance along survey path',

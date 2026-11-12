@@ -20,7 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import catalog  # noqa: F401 - importing registers every tool
 from .catalog import summarise_run
-from .context import RunContext
+from .context import RunContext, option_label
 from .controller import (BROKE, DEFAULT_FINISH, DEFAULT_MAX_STEPS, FLEXIBLE_MAX_STEPS, PROCEED, SKIP,
                          STEP_LIMIT, STOP, STOPPED, route_ahead, run_controller)
 from .modes import announcement, auto, completion
@@ -706,7 +706,7 @@ def run_workflow(workflow_config: Dict[str, Any], api_key: Optional[str],
     # data forced, and the report has to be able to say which it is.
     for asked in ctx.questions:
         ctx.note(f"A choice was put to the user: {asked['question']} "
-                 f"Answered '{asked['answer']}'.")
+                 f"Answered: {option_label(asked.get('options'), asked['answer'])}.")
 
     # Nothing is raised, even when no step succeeded: the run comes back
     # "incomplete" with each failure and what the model made of it among the

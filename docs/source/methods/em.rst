@@ -80,7 +80,8 @@ Desktop support
 
 :doc:`Desktop Studio </agents/desktop_studio>` has an EM processing module
 covering import, gate quality control, inversion settings and the recovered
-section.
+section. A video shows the AQUAH assistant inverting a TEM2Go survey and
+mapping it at several depths with its uncertainty: :ref:`studio-demo-videos`.
 
 Python examples
 ---------------

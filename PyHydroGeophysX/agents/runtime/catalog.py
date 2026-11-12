@@ -17,6 +17,7 @@ that the step finished - "5 surveys, 812 measurements each, 2017-11-05 to
 another one otherwise.
 """
 
+import json
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -547,6 +548,53 @@ def _climate_wanted(ctx: RunContext) -> bool:
     return wants_climate(ctx.config)
 
 
+def _survey_stamps(ctx: RunContext) -> List[str]:
+    """Every survey's acquisition time, as text; empty when any one is unknown.
+
+    From the inversion's own timing once it exists, otherwise from the file
+    names (or headers) of the surveys to be loaded.
+    """
+    results = ctx.get("inversion_results")
+    timing = (results.get("survey_timing") or {}) if isinstance(results, Mapping) else {}
+    stamps = list(timing.get("timestamps") or [])
+    files = ctx.get("ert_files") or survey_files(ctx.config)
+    if not stamps and files:
+        from PyHydroGeophysX.data_processing.survey_timing import survey_timing
+
+        stamps = [t.isoformat(sep=" ") if t else ""
+                  for t in survey_timing([str(f) for f in files]).timestamps]
+    return stamps if stamps and all(stamps) else []
+
+
+def _cover_surveys(ctx: RunContext, dates: Any) -> Any:
+    """The climate period, widened to the lead-in of the first survey and the last survey.
+
+    The weather comparison gives the first survey the weather of the days
+    before it; a period that starts on the survey day, as "from November"
+    does, leaves that row blank.
+    """
+    from datetime import date, timedelta
+
+    from .._weather_comparison import LEAD_DAYS
+
+    stamps = _survey_stamps(ctx)
+    if not stamps or not isinstance(dates, (list, tuple)) or len(dates) != 2:
+        return dates
+    try:
+        start, end = (date.fromisoformat(str(d)[:10]) for d in dates)
+    except ValueError:
+        return dates
+    days = [date.fromisoformat(s[:10]) for s in stamps]
+    first, last = min(days) - timedelta(days=LEAD_DAYS), max(days)
+    if start <= first and end >= last:
+        return dates
+    widened = (min(start, first).isoformat(), max(end, last).isoformat())
+    ctx.note(f"The climate period was widened from {dates[0]} - {dates[1]} to {widened[0]} - "
+             f"{widened[1]}, to cover the {LEAD_DAYS} days before the first survey and the "
+             f"last survey.")
+    return widened
+
+
 def _fetch_climate(ctx: RunContext) -> Tuple[str, Dict[str, Any]]:
     from ..climate_data_agent import ClimateDataAgent
 
@@ -580,6 +628,7 @@ def _fetch_climate(ctx: RunContext) -> Tuple[str, Dict[str, Any]]:
     if not dates:
         raise ValueError("No period for the climate series: give "
                          "climate_config['dates'] as (start, end).")
+    dates = _cover_surveys(ctx, dates)
     agent = ClimateDataAgent(**agent_kwargs(ctx))
     # The agent reads its options (pet_method, antecedent_days, ert_timestamps,
     # crs) at the top level; nested under "climate_config" they never arrived.
@@ -669,6 +718,8 @@ def _invert_time_lapse(ctx: RunContext) -> Tuple[str, Dict[str, Any]]:
     })
     if results.get("status") != "success":
         raise ValueError(str(results.get("error") or "Time-lapse inversion failed."))
+    if (results.get("error_model") or {}).get("harmonized"):
+        ctx.note(results["error_model"]["note"])
     bundle = export_model_bundle(ctx, results)
     return (f"Inverted all surveys together: {_describe_models(results)}.",
             {"inversion_results": results,
@@ -842,7 +893,11 @@ def _water_content_wanted(ctx: RunContext) -> bool:
 PRODUCERS = {"water_content": ("convert_water_content", "convert_tdem_water_content",
                                "convert_mt_water_content"),
              "climate": ("fetch_climate",),
+             "weather_comparison": ("compare_weather",),
              "spatial_map": ("map_tdem_plan_view",)}
+
+#: Optional steps and the aspect of the request (``request_methods``) they serve.
+_STEP_ASPECT = {"fuse_methods": "fusion"}
 
 #: The steps that recover a resistivity model a conversion can start from.
 _MODEL_STEPS = ("load_ert_surveys", "invert_time_lapse", "invert_ert", "load_tdem_data",
@@ -925,6 +980,10 @@ def shortfall_reasons(ctx: RunContext,
         failed = _last_failure(ctx, PRODUCERS["climate"])
         reasons["climate"] = (plain_error(failed.error) if failed is not None
                               else climate_blocker(ctx.config) or "the climate step did not run")
+    elif wants_climate(ctx.config) and not ctx.has("weather_comparison"):
+        failed = _last_failure(ctx, PRODUCERS["weather_comparison"])
+        reasons["weather_comparison"] = (plain_error(failed.error) if failed is not None
+                                         else "the comparison step did not run")
     if wants_spatial_map(ctx.config) and not ctx.has("plan_maps"):
         failed = _last_failure(ctx, PRODUCERS["spatial_map"])
         reasons["spatial_map"] = (plain_error(failed.error) if failed is not None
@@ -964,8 +1023,15 @@ def not_delivered_items(ctx: RunContext, delivered: Mapping[str, Any]) -> List[T
         items.append((PRODUCTS[product], str(reason or "it was not produced")))
         # The step that makes a missing product is stated through the product.
         covered.update(PRODUCERS.get(product, ()))
+    # A step left out that serves something the request did not ask for (a
+    # fusion of methods, when the request named one method) is not missing
+    # from the report: it was never wanted.
+    asked = ctx.config.get("request_methods") or {}
+    unwanted = {tool for tool, aspect in _STEP_ASPECT.items() if asked.get(aspect) is False}
     last: Dict[str, Any] = {}
     for step in ctx.steps:
+        if step.status == "skipped" and step.tool in unwanted:
+            continue
         if (step.status in ("failed", "skipped") and not ctx.ran(step.tool)
                 and step.tool not in covered):
             last[step.tool] = step
@@ -1069,6 +1135,9 @@ def _convert_water_content(ctx: RunContext) -> Tuple[str, Dict[str, Any]]:
         log_std = None
     agent = PetrophysicsAgent(**agent_kwargs(ctx))
     per_step: List[Dict[str, Any]] = []
+    # One seed for every survey: each draw then uses the same parameters in
+    # every survey, so differences between surveys are paired draw by draw.
+    seed = int(config.get("seed", 7))
     for index, model in enumerate(models):
         step = agent.execute({
             "resistivity_model": model,
@@ -1078,6 +1147,7 @@ def _convert_water_content(ctx: RunContext) -> Tuple[str, Dict[str, Any]]:
             "petrophysical_params": config.get("petrophysical_params", {}),
             "layer_params": layer_params,
             "n_realizations": config.get("n_realizations", 100),
+            "seed": seed,
             "geological_context": config.get("geological_context", "generic watershed"),
             "output_dir": str(Path(ctx.output_dir) / "petrophysics"
                               / f"timestep_{index + 1}"),
@@ -1104,6 +1174,9 @@ def _convert_water_content(ctx: RunContext) -> Tuple[str, Dict[str, Any]]:
                 "n_realizations", "inversion_uncertainty"):
         results[key] = first.get(key)
     flag = _state_prior(ctx, first)
+    results["saturation_capped"] = _capped_saturation(per_step)
+    if len(per_step) > 1:
+        results["water_content_change"] = _paired_changes(ctx, per_step)
 
     figure = _draw_water_content(ctx, mesh, per_step)
     if figure:
@@ -1120,6 +1193,49 @@ def _convert_water_content(ctx: RunContext) -> Tuple[str, Dict[str, Any]]:
     if layering:
         summary += f" {layering}"
     return summary, {"inversion_results": results, "water_content": per_step}
+
+
+def _capped_saturation(per_step: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Cells where the relation gives a saturation of 1 or more, survey by survey.
+
+    A cell counts when its saturation is capped in at least half the draws.
+    The relation does not fit the inverted resistivity there.
+    """
+    rows = []
+    for index, step in enumerate(per_step):
+        capped = step.get("saturation_capped") or {}
+        cells, fractions = capped.get("cells") or [0], capped.get("fraction") or [0.0]
+        rows.append({"survey": index + 1, "cells": int(cells[0]),
+                     "n_cells": int(capped.get("n_cells") or 0),
+                     "fraction": float(fractions[0])})
+    fractions = [row["fraction"] for row in rows]
+    return {"surveys": rows, "any": any(row["cells"] for row in rows),
+            "min_fraction": min(fractions, default=0.0),
+            "max_fraction": max(fractions, default=0.0)}
+
+
+def _paired_changes(ctx: RunContext, per_step: Sequence[Mapping[str, Any]]
+                    ) -> List[Dict[str, Any]]:
+    """The section-mean change from the first survey, with its paired-draw uncertainty.
+
+    Every survey was converted with the same seed, so draw k uses the same
+    parameters in each; the standard deviation of the draw-by-draw difference
+    is the uncertainty of the change, which shared parameter errors largely
+    cancel. It covers the petrophysical parameters only. Written to
+    ``petrophysics/water_content_change.csv``.
+    """
+    from .._decisions import paired_changes
+
+    rows = paired_changes(per_step, [stamp[:10] for stamp in _survey_stamps(ctx)])
+    if rows:
+        out = Path(ctx.output_dir) / "petrophysics"
+        out.mkdir(parents=True, exist_ok=True)
+        columns = list(rows[0])
+        with open(out / "water_content_change.csv", "w", encoding="utf-8") as handle:
+            handle.write(",".join(columns) + "\n")
+            for row in rows:
+                handle.write(",".join(str(row[c]) for c in columns) + "\n")
+    return rows
 
 
 def _draw_water_content(ctx: RunContext, mesh: Any, per_step: Sequence[Mapping[str, Any]]
@@ -1149,8 +1265,13 @@ register(Tool(
     name="convert_water_content",
     description="Convert the recovered resistivity to volumetric water content "
                 "for every survey, propagating petrophysical uncertainty by "
-                "Monte Carlo. Required whenever the request asks about water "
-                "content, moisture or saturation.",
+                "Monte Carlo. A value the request gives is drawn from a normal "
+                "distribution around it (standard deviation 5% of the value, "
+                "0.5% for rho_sat); a range is drawn about its midpoint with a "
+                "quarter of its width as standard deviation; a parameter not "
+                "given gets a default with a wide spread. The report states the "
+                "ranges drawn. No temperature correction. Required whenever the "
+                "request asks about water content, moisture or saturation.",
     handler=_convert_water_content,
     # Evaluation, not just the inversion. `evaluate_inversion` may retry with
     # adjusted regularization and *replace* the model; a conversion that ran
@@ -1164,6 +1285,95 @@ register(Tool(
     label="Convert to water content",
     module="geo_hydrology",
     when=lambda ctx: _water_content_wanted(ctx) and not _structure_pending(ctx),
+))
+
+
+def _weather_comparison_due(ctx: RunContext) -> bool:
+    """The request relates the surveys to the weather, and the model it is set against is final.
+
+    It waits for the water content when the request asked for it, so the
+    comparison reads the converted series, and for a structural constraint
+    still to come, which would replace the model.
+    """
+    if not wants_climate(ctx.config) or _structure_pending(ctx):
+        return False
+    return (not _water_content_wanted(ctx) or ctx.has("water_content")
+            or ctx.attempted("convert_water_content"))
+
+
+def _compare_weather(ctx: RunContext) -> Tuple[str, Dict[str, Any]]:
+    from .._figstyle import style_from_config
+    from .._weather_comparison import compare_weather, draw_weather_comparison
+
+    results = ctx.get("inversion_results") or {}
+    stamps = _survey_stamps(ctx)
+    if not stamps:
+        raise ValueError("the survey times are not known (neither the file names nor the "
+                         "file headers give them), so the weather cannot be lined up with "
+                         "the surveys")
+    steps = results.get("time_lapse_water_content") or ctx.get("water_content") or []
+    models = results.get("time_lapse_models") or []
+    if not models and results.get("resistivity_model") is not None:
+        models = [results["resistivity_model"]]
+    corrected = bool((results.get("temperature_correction") or {}).get("applied"))
+    climate = ctx.get("climate_data")
+    comparison = compare_weather(
+        climate, stamps,
+        water_content=[s.get("water_content_mean") for s in steps] or None,
+        water_content_sd=[s.get("water_content_std") for s in steps] or None,
+        water_content_draws=[s.get("section_mean_draws") for s in steps] or None,
+        resistivity=models or None, temperature_corrected=corrected,
+        sd_source=("petrophysical parameters and the inversion's posterior"
+                   if results.get("inversion_uncertainty") else
+                   "petrophysical parameters only"))
+
+    out = Path(ctx.output_dir) / "climate"
+    out.mkdir(parents=True, exist_ok=True)
+    table = comparison["table"]
+    table.to_csv(out / "weather_by_survey.csv", index=False)
+    with open(out / "weather_by_survey.json", "w", encoding="utf-8") as handle:
+        json.dump({**{k: v for k, v in comparison.items() if k != "table"},
+                   "table": json.loads(table.to_json(orient="records"))},
+                  handle, indent=1, default=str)
+    comparison["csv_file"] = str(out / "weather_by_survey.csv")
+    try:
+        comparison["figure"] = draw_weather_comparison(
+            comparison, climate, str(out / "weather_and_water_content.png"),
+            style=style_from_config({"figure_style": _figure_style(ctx)}))
+    except Exception as error:  # noqa: BLE001 - the table stands without the picture
+        ctx.note(f"The weather comparison figure could not be drawn: {error}")
+    # What limits the comparison is a warning; what it shows is in the report.
+    for caveat in comparison["caveats"]:
+        ctx.note(caveat)
+
+    n = comparison["n_surveys"]
+    summary = (f"Lined up the daily weather with the {n} survey(s): precipitation, reference "
+               f"evapotranspiration and frost days over each interval, mean air temperature "
+               f"over the {comparison['temperature_days']} days before each survey")
+    if "water_content" in table:
+        summary += ", set against the section-mean water content"
+    for item in comparison["correlations"]:
+        summary += (f". Rank correlation of the water-content changes with the "
+                    f"{item['against']}: {item['rho']:+.2f} over {item['n']} intervals")
+        if item.get("critical") is not None:
+            summary += f" (|rho| >= {item['critical']:.2f} needed at the 5 % level)"
+    return summary + ".", {"weather_comparison": comparison}
+
+
+register(Tool(
+    name="compare_weather",
+    description="Line the daily weather up with the survey dates - precipitation, "
+                "evapotranspiration and frost days between surveys, air temperature "
+                "before each - and set the water content (or resistivity) of each "
+                "survey against it, as a table, a figure and a report section. "
+                "Required whenever the request asks to relate the results to "
+                "weather or climate.",
+    handler=_compare_weather,
+    requires=("climate_data", "inversion_results", "evaluation_results"),
+    produces=("weather_comparison",),
+    label="Compare with weather",
+    module="geo_hydrology",
+    when=_weather_comparison_due,
 ))
 
 
@@ -3227,6 +3437,8 @@ def _survey_report_input(ctx: RunContext, results: Dict[str, Any]) -> Dict[str, 
     climate = ctx.get("climate_data")
     if isinstance(climate, Mapping):
         workflow_data["climate_data"] = climate
+    if ctx.get("weather_comparison"):
+        workflow_data["weather_comparison"] = ctx.get("weather_comparison")
     if results.get("structure_constrained"):
         # The report's seismic section and its "Seismic Integration" line read
         # this; without it a constrained run would be reported as ERT alone.
@@ -3240,7 +3452,8 @@ def _survey_report_input(ctx: RunContext, results: Dict[str, Any]) -> Dict[str, 
     for key in _SURVEY_RESULTS:
         if ctx.has(key):
             workflow_data[key] = ctx.get(key)
-    delivered = {**results, "climate_data": ctx.get("climate_data")}
+    delivered = {**results, "climate_data": ctx.get("climate_data"),
+                 "weather_comparison": ctx.get("weather_comparison")}
     workflow_data["not_delivered"] = not_delivered_items(ctx, delivered)
     return {"workflow_data": workflow_data, "config": config,
             "output_dir": str(ctx.output_dir)}
@@ -3261,12 +3474,14 @@ def _write_report(ctx: RunContext) -> Tuple[str, Dict[str, Any]]:
     failure = _water_content_failure(ctx, results)
     # Climate data are a step output of their own, not part of the inversion
     # results; without them here every run that retrieved them was told it had not.
-    delivered = {**results, "climate_data": ctx.get("climate_data")}
+    delivered = {**results, "climate_data": ctx.get("climate_data"),
+                 "weather_comparison": ctx.get("weather_comparison")}
     payload = {
         "inversion_results": ({**results, "water_content_failed": failure} if failure
                               else results),
         "not_delivered": not_delivered_items(ctx, delivered),
         "climate_data": ctx.get("climate_data"),
+        "weather_comparison": ctx.get("weather_comparison"),
         "site_info": site_info,
         "comparison_data": ctx.get("comparison_data"),
         "raw_figures": ctx.get("ert_raw_figures") or [],

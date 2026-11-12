@@ -251,17 +251,8 @@ in the center. Use **File → Save Runs to Project** to retain runs in project h
 Report availability depends on the workflow and installed dependencies. Keys are
 passed through stdin and are not included in saved workflow configuration.
 
-Watch the updated Qt interface walkthrough:
-
-.. raw:: html
-
-   <div class="setup-video">
-     <iframe src="https://www.youtube-nocookie.com/embed/cSUEGBFGxrI"
-       title="PyHydroGeophysX Qt Desktop Studio walkthrough"
-       loading="lazy" allow="fullscreen; picture-in-picture" allowfullscreen></iframe>
-   </div>
-
-`Watch on YouTube <https://www.youtube.com/watch?v=cSUEGBFGxrI>`_.
+Three recordings show AQUAH running complete workflows on field data, in Auto
+to report and step by step: :ref:`studio-demo-videos`.
 
 .. figure:: /_static/studio_overview.png
    :alt: PyHydroGeophysX Professional Studio main window
@@ -287,6 +278,60 @@ The main window has six working areas:
    and backend errors. Check this panel first when a run does not start.
 6. **Status bar** -- the current module and whether the interface is ready or
    busy.
+
+.. _studio-demo-videos:
+
+AQUAH on field data
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Three recordings show AQUAH running a complete workflow on field data, from the
+folder the instrument wrote to the report. They were recorded live in the
+studio; long waits are sped up and marked, and each opens with a 30-second
+preview.
+
+.. raw:: html
+
+   <div class="phgx-demos">
+     <figure class="phgx-demo">
+       <div class="setup-video">
+         <iframe src="https://www.youtube-nocookie.com/embed/_i0lMe0HhB4"
+           title="Agentic AI for time-lapse ERT: from field data to soil water content with uncertainty (Part 1)"
+           loading="lazy" allow="fullscreen; picture-in-picture" allowfullscreen></iframe>
+       </div>
+       <figcaption><strong>Time-lapse ERT, Auto to report (4:44).</strong> The
+       five daily DAS-1 surveys of the No-Name hillslope (Snowy Range, Wyoming)
+       in <code>examples/data/ERT/DAS</code>. The assistant sorts the files,
+       inverts the five days together, rates its own result and turns
+       resistivity into water content with the rock-physics values of Example 1
+       in the AQUAH paper, its uncertainty from Monte Carlo draws.
+       <a href="https://www.youtube.com/watch?v=_i0lMe0HhB4">Watch on YouTube</a></figcaption>
+     </figure>
+     <figure class="phgx-demo">
+       <div class="setup-video">
+         <iframe src="https://www.youtube-nocookie.com/embed/CwxbQS3lLaA"
+           title="Agentic AI for time-lapse ERT: step by step, the AI asks you at each decision (Part 2)"
+           loading="lazy" allow="fullscreen; picture-in-picture" allowfullscreen></iframe>
+       </div>
+       <figcaption><strong>Time-lapse ERT, step by step (7:19).</strong> The same
+       surveys: the assistant works the ERT page and asks at each decision.
+       Generic rock-physics values give a narrow &plusmn; and an answer it calls
+       unreliable; the paper's values given as ranges give a &plusmn; about
+       three times wider.
+       <a href="https://www.youtube.com/watch?v=CwxbQS3lLaA">Watch on YouTube</a></figcaption>
+     </figure>
+     <figure class="phgx-demo">
+       <div class="setup-video">
+         <iframe src="https://www.youtube-nocookie.com/embed/2M1qsMgPLzY"
+           title="Agentic AI for TEM soundings: from a raw field folder to resistivity maps with uncertainty"
+           loading="lazy" allow="fullscreen; picture-in-picture" allowfullscreen></iframe>
+       </div>
+       <figcaption><strong>TEM soundings, Auto to report (3:57).</strong> A
+       TEM2Go survey of 1013 soundings on 19 lines: both moments inverted with
+       lateral constraints, the depth of investigation, and resistivity maps at
+       six depths, each with its kriging uncertainty.
+       <a href="https://www.youtube.com/watch?v=2M1qsMgPLzY">Watch on YouTube</a></figcaption>
+     </figure>
+   </div>
 
 Download the Desktop App
 --------------------------------------------------------------------------------
@@ -488,8 +533,12 @@ Step 3 -- apply QC filters
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Set **Min rhoa**, **Max rhoa**, and optionally **Max error**, then click
-**Apply filter**. A Max error value of zero disables the error filter. The Log
-reports how many measurements were retained and removed. Click **Reset** to
+**Apply filter**. A Max error value of zero disables the error filter. **Max
+rhoa** starts at the highest resistivity the run you chose lets its model take:
+10 000 ohm-m for a time-lapse series on the in-house, E4D or R2/R3t engine,
+100 000 ohm-m for one survey or an ADTLERT series. A reading far above it
+cannot be fitted. A value you type stays when you change mode or engine. The
+Log reports how many measurements were retained and removed. Click **Reset** to
 return to the original loaded data before trying different thresholds.
 
 Do not use a narrow resistivity range simply to make a smooth-looking plot.

@@ -85,7 +85,7 @@ The detail behind the steps of `SKILL.md`, with the code each rests on.
 
 | Check | Key | Starting value |
 |---|---|---|
-| Apparent resistivity range | `min_rhoa`, `max_rhoa` | 0 to 100000 ohm-m |
+| Apparent resistivity range | `min_rhoa`, `max_rhoa` | 0 to the model's upper bound: 10000 ohm-m (in-house, E4D, R2/R3t time-lapse), 100000 (one survey, ADTLERT time-lapse) |
 | Relative error | `max_error` | 20 (percent; 0 = off) |
 | rhoa above 0 | `drop_nonpositive_rhoa` | true |
 | Potential | `min_voltage` | 1e-5 V |

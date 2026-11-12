@@ -5,7 +5,7 @@ Specialized agent for performing ERT inversion with optional structural constrai
 """
 
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -28,6 +28,105 @@ def _mesh_settings(inversion_params: Dict[str, Any]) -> Dict[str, float]:
         if value is not None:
             out[key] = float(value)
     return out
+
+
+def _error_rows(path: str) -> Tuple[List[str], int, int]:
+    """The lines of an exported data file, and where its readings start and end.
+
+    The file is the one :func:`export_for_inversion` writes: the electrode
+    count, ``# x y z``, the electrodes, the reading count, ``# a b m n r rhoa
+    k err``, the readings, the error last on each line.
+    """
+    with open(path, encoding='utf-8') as handle:
+        lines = handle.read().splitlines()
+    n_elec = int(lines[0].split()[0])
+    count_line = 2 + n_elec
+    first = count_line + 2
+    return lines, first, first + int(lines[count_line].split()[0])
+
+
+def read_survey_errors(path: str) -> np.ndarray:
+    """The relative error of each reading in an exported data file."""
+    lines, first, last = _error_rows(path)
+    return np.array([float(line.split()[-1]) for line in lines[first:last]])
+
+
+def write_survey_errors(path: str, errors: Sequence[float]) -> None:
+    """Replace the error column of an exported data file, nothing else."""
+    lines, first, last = _error_rows(path)
+    if last - first != len(errors):
+        raise ValueError(f"{path} holds {last - first} readings, not {len(errors)}")
+    for row, value in zip(range(first, last), errors):
+        fields = lines[row].split()
+        lines[row] = " ".join(fields[:-1] + [repr(float(value))])
+    with open(path, 'w', encoding='utf-8') as handle:
+        handle.write("\n".join(lines) + "\n")
+
+
+def harmonize_survey_errors(errors: Sequence[np.ndarray], floor: float
+                            ) -> Tuple[List[np.ndarray], Dict[str, Any]]:
+    """One error model for every survey of a time-lapse series.
+
+    A survey with reciprocal readings is exported with an error for each
+    reading, measured; a survey without them gets one default value for all.
+    Inverted together, a survey at a 1 % measured error weighs about 25 times
+    as much in the misfit as one at a 5 % default, so the model is fitted to
+    it and the others' changes are shaped by its noise. Where the series mixes
+    the two, every reading's error is raised to at least the default the
+    other surveys carry (``floor`` when they carry several): the surveys then
+    weigh alike, and a measured error above the default still marks a poor
+    reading. A series of one kind is left as it is.
+
+    Parameters
+    ----------
+    errors : sequence of arrays
+        Each survey's relative errors, in survey order.
+    floor : float
+        The relative error the inversion uses where a survey gives none.
+
+    Returns
+    -------
+    errors : list of arrays
+        The errors to invert with.
+    record : dict
+        ``harmonized``, the ``floor`` applied, which surveys had ``measured``
+        and which ``default`` errors (1-based), the median error of each
+        survey ``before`` and ``after``, and a ``note`` for the report.
+
+    Examples
+    --------
+    >>> out, record = harmonize_survey_errors(
+    ...     [np.full(4, 0.05), np.array([0.01, 0.02, 0.08, 0.01])], 0.05)
+    >>> out[1].tolist(), record['harmonized'], record['measured']
+    ([0.05, 0.05, 0.08, 0.05], True, [2])
+    >>> harmonize_survey_errors([np.full(3, 0.05), np.full(3, 0.05)], 0.05)[1]['harmonized']
+    False
+    """
+    arrays = [np.asarray(e, dtype=float).copy() for e in errors]
+    uniform = [bool(a.size) and float(np.ptp(a)) <= 1e-9 * max(float(np.max(a)), 1e-12)
+               for a in arrays]
+    defaults = sorted({round(float(a[0]), 9) for a, u in zip(arrays, uniform) if u})
+    record: Dict[str, Any] = {
+        'harmonized': False,
+        'measured': [i + 1 for i, u in enumerate(uniform) if not u],
+        'default': [i + 1 for i, u in enumerate(uniform) if u],
+        'before': [float(np.median(a)) if a.size else None for a in arrays],
+    }
+    if not record['measured'] or not record['default']:
+        record['after'] = record['before']
+        return arrays, record
+    level = defaults[0] if len(defaults) == 1 else float(floor)
+    raised = [np.maximum(a, level) for a in arrays]
+    record.update({
+        'harmonized': True, 'floor': level,
+        'after': [float(np.median(a)) for a in raised],
+        'note': (f"Survey(s) {', '.join(map(str, record['measured']))} carried measured "
+                 f"(reciprocal) errors and the others one default of {level:.0%}. Inverted "
+                 f"as they were, the measured surveys would have outweighed the others; "
+                 f"every reading's error was raised to at least {level:.0%}, so the surveys "
+                 f"weigh alike and a measured error above it still marks a poor reading."),
+    })
+    return raised, record
 
 
 # ---------------------------------------------------------------------------
@@ -467,7 +566,24 @@ Provide a brief interpretation (2-3 sentences) about:
                 new_file = os.path.join(output_dir, f'tl_data_{i:03d}.dat')
                 shutil.move(data_file, new_file)
                 data_files.append(new_file)
-            
+
+            # One error model for the whole series: surveys with reciprocals
+            # are exported with measured errors, the rest with one default.
+            error_model = None
+            if inversion_params.get('harmonize_errors', True):
+                try:
+                    errors, error_model = harmonize_survey_errors(
+                        [read_survey_errors(f) for f in data_files],
+                        float(inversion_params.get('relativeError', 0.05)))
+                except (OSError, ValueError, IndexError) as error:
+                    self._log_execution(f"Survey errors not compared ({error}); each "
+                                        f"survey keeps its own.", level='WARNING')
+                    error_model = None
+                if error_model and error_model['harmonized']:
+                    for path, values in zip(data_files, errors):
+                        write_survey_errors(path, values)
+                    self._log_execution(error_model['note'])
+
             # Set inversion parameters following Ex_TL_inversion.py pattern
             lambda_val = inversion_params.get('lambda', 50.0)
             alpha = temporal_reg  # Temporal regularization parameter
@@ -585,6 +701,9 @@ Provide a brief interpretation (2-3 sentences) about:
                 'final_models_uncorrected': (
                     tl_result.final_models if temperature_report.get('applied') else None),
                 'survey_timing': timing.to_dict() if timing is not None else None,
+                # The data errors the surveys were inverted with, and whether
+                # they were brought to one model (harmonize_survey_errors).
+                'error_model': error_model,
                 'mesh': tl_result.mesh,
                 # Two different things that were both called 'method'. The
                 # report printed this one under "Solver Method" and showed the

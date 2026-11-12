@@ -336,6 +336,25 @@ def _stated_numbers(text):
     return numbers
 
 
+def _plain_value(value):
+    """A parsed petrophysical value as a number or a ``[low, high]`` pair.
+
+    The model reading a request sometimes writes a range as
+    ``{"min": 400, "max": 700, "units": "ohm-m"}``; read as it stands, the
+    stated-value check found no number in it and dropped what the user gave.
+
+    >>> _plain_value({'min': 400, 'max': 700, 'units': 'ohm-m'}), _plain_value({'value': 0.37})
+    ([400, 700], 0.37)
+    """
+    if isinstance(value, dict):
+        for low, high in (("min", "max"), ("low", "high"), ("lower", "upper"), ("from", "to")):
+            if value.get(low) is not None and value.get(high) is not None:
+                return [value[low], value[high]]
+        if value.get("value") is not None:
+            return value["value"]
+    return value
+
+
 def _is_stated(value, numbers):
     values = value if isinstance(value, (list, tuple)) else [value]
     try:
@@ -375,6 +394,7 @@ def drop_unstated_petrophysics(config, request):
     params = config.get('petrophysical_params')
     if isinstance(params, dict):
         for key in [k for k in params if k in _PETRO_VALUE_KEYS]:
+            params[key] = _plain_value(params[key])
             if params[key] is not None and not _is_stated(params[key], numbers):
                 dropped.append(f"{key} {params.pop(key)}")
     layers = config.get('layer_params')
@@ -385,6 +405,7 @@ def drop_unstated_petrophysics(config, request):
                 continue
             for key in [k for k in layer
                         if k.endswith('_range') or k in _PETRO_VALUE_KEYS]:
+                layer[key] = _plain_value(layer[key])
                 if layer[key] is not None and not _is_stated(layer[key], numbers):
                     dropped.append(f"{name} {key} {layer.pop(key)}")
             if not layer:

@@ -1335,6 +1335,21 @@ class GeoHydrologyModule(BaseModule):
                           "or a bundle (mesh_res.bms, resmodel.npy, index_marker.npy).")},
                 {"name": "detect_layers", "args": {},
                  "desc": "Re-detect geological layers from the loaded model markers."},
+                {"name": "set_layers",
+                 "args": {"layers": [{"marker": "int", "enabled": "bool", "name": "str"}]},
+                 "desc": ("Tick (enabled) or untick the model's layers to estimate in, and "
+                          "name them. A layer without default rock physics, such as the "
+                          "single unit of a model with no structure, starts unticked.")},
+                {"name": "set_rock_physics",
+                 "args": {"marker": "int (omit for every ticked layer)",
+                          "params": {"<" + "|".join(_PARAM_SPECS) + ">":
+                                     "{mean, std}, [low, high] or a value"}},
+                 "desc": ("Set a ticked layer's rock physics: cementation exponent m, "
+                          "pore-water resistivity rho_fluid (ohm-m), saturation exponent n, "
+                          "surface conductivity sigma_sur (S/m) and porosity, each a mean "
+                          "and a spread; [low, high] is read as a 95 % range (std = width "
+                          "/ 4). Keys left out keep their values. The state lists each "
+                          "layer's values and whether they are still the page's defaults.")},
                 {"name": "select_products", "args": {"products": [k for k, _ in _PRODUCTS]},
                  "desc": "Choose hydrologic products to estimate."},
                 {"name": "set_params", "args": {"params": {"<key>": "value"}},
@@ -1356,6 +1371,9 @@ class GeoHydrologyModule(BaseModule):
             "use_example_data": lambda: self._agent_use_example_data(),
             "set_data_dir": lambda: self._agent_set_data_dir(args.get("path")),
             "detect_layers": lambda: self._agent_detect_layers(),
+            "set_layers": lambda: self._agent_set_layers(args.get("layers")),
+            "set_rock_physics": lambda: self._agent_set_rock_physics(
+                args.get("marker"), args.get("params")),
             "select_products": lambda: self._agent_select_products(args.get("products")),
             "set_params": lambda: self._agent_set_params(args.get("params", args)),
             "goto_step": lambda: self._agent_goto_step(args.get("step")),
@@ -1412,6 +1430,7 @@ class GeoHydrologyModule(BaseModule):
             "data_dir": str(self._data_dir() or ""),
             "products": self._collect_products(),
             "enabled_layers": [r["marker"] for r in self._enabled_layers()],
+            "layers": self._agent_layers(),
             "run_blocked_because": self._run_blocker(),
             "last_result_status": last.get("status"),
             "last_run_problem": self._run_problem,
@@ -1476,6 +1495,96 @@ class GeoHydrologyModule(BaseModule):
             return {"status": "failed", "error": "Load a model first (use_example_data or set_data_dir)."}
         self._refresh_layer_rows()
         return {"status": "ok", "enabled_layers": [r["marker"] for r in self._enabled_layers()]}
+
+    def _agent_layers(self) -> List[Dict[str, Any]]:
+        """Each layer: ticked or not, its name and size, and its rock physics."""
+        params = {int(entry["marker"]): entry for entry in self._collect_layers()}
+        rows = []
+        for row in self._layer_rows:
+            marker = int(row["marker"])
+            layer = {"marker": marker, "name": row["name"].text().strip(),
+                     "enabled": row["enabled"].isChecked(), "n_cells": row["n_cells"]}
+            if marker in params:
+                rock = {key: params[marker][key] for key in _PARAM_SPECS}
+                layer["rock_physics"] = rock
+                layer["rock_physics_is_default"] = rock == self._layer_default(marker)
+            rows.append(layer)
+        return rows
+
+    def _agent_set_layers(self, layers: Any) -> Dict[str, Any]:
+        if self._summary is None:
+            return {"status": "failed", "error": "Load a model first (use_ert_model or set_data_dir)."}
+        if not isinstance(layers, list) or not layers:
+            return {"status": "failed", "error": "Provide 'layers' as a list of {marker, enabled, name}.",
+                    "layers": self._agent_layers()}
+        rows = {int(row["marker"]): row for row in self._layer_rows}
+        unknown = []
+        for entry in layers:
+            try:
+                row = rows[int((entry or {}).get("marker"))]
+            except (KeyError, TypeError, ValueError):
+                unknown.append((entry or {}).get("marker"))
+                continue
+            if entry.get("name"):
+                row["name"].setText(str(entry["name"]))
+            if "enabled" in entry:
+                row["enabled"].blockSignals(True)
+                row["enabled"].setChecked(bool(entry["enabled"]))
+                row["enabled"].blockSignals(False)
+        self._on_layers_changed()
+        result = {"status": "ok" if not unknown else "failed", "layers": self._agent_layers()}
+        if unknown:
+            result["error"] = f"No layer with marker {unknown}; the model has {sorted(rows)}."
+        return result
+
+    def _agent_set_rock_physics(self, marker: Any, params: Any) -> Dict[str, Any]:
+        if not isinstance(params, dict) or not params:
+            return {"status": "failed", "error": "Provide 'params' as a JSON object.",
+                    "keys": list(_PARAM_SPECS)}
+        ticked = [int(r["marker"]) for r in self._enabled_layers()]
+        if marker is None:
+            targets = ticked
+        else:
+            try:
+                targets = [int(marker)]
+            except (TypeError, ValueError):
+                return {"status": "failed", "error": f"'marker' {marker!r} is not a layer number."}
+        missing = [m for m in targets if m not in self._param_widgets]
+        if not targets or missing:
+            return {"status": "failed",
+                    "error": "Tick the layer first with set_layers; only ticked layers take rock physics.",
+                    "layers": self._agent_layers()}
+        applied: Dict[str, Any] = {}
+        ignored: Dict[str, str] = {}
+        for key, value in params.items():
+            if key not in _PARAM_SPECS:
+                ignored[key] = "unknown key; use " + ", ".join(_PARAM_SPECS)
+                continue
+            if isinstance(value, dict):
+                mean, std = value.get("mean"), value.get("std", 0.0)
+            elif isinstance(value, (list, tuple)) and len(value) == 2:
+                low, high = sorted(float(v) for v in value)
+                mean, std = (low + high) / 2, (high - low) / 4
+            else:
+                mean, std = value, 0.0
+            try:
+                mean, std = float(mean), float(std)
+            except (TypeError, ValueError):
+                ignored[key] = f"{value!r} is not a number, a range or {{mean, std}}"
+                continue
+            for target in targets:
+                mean_box, std_box = self._param_widgets[target][key]
+                mean_box.setValue(mean)
+                std_box.setValue(abs(std))
+                if (abs(mean_box.value() - mean) > 10 ** -mean_box.decimals()
+                        or abs(std_box.value() - abs(std)) > 10 ** -std_box.decimals()):
+                    ignored[key] = (f"limited to the page's range: {mean_box.minimum():g} to "
+                                    f"{mean_box.maximum():g}, spread up to {std_box.maximum():g}")
+            applied[key] = {"mean": mean_box.value(), "std": std_box.value()}
+        for target in targets:
+            self._update_param_summary(target)
+        return {"status": "ok" if applied else "failed", "applied": applied,
+                "ignored": ignored, "layers": self._agent_layers()}
 
     def _agent_select_products(self, products: Any) -> Dict[str, Any]:
         valid = {k for k, _ in _PRODUCTS}

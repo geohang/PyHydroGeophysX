@@ -118,7 +118,9 @@ Variants of the same reply:
 - for something no step does: "script": "<what a short Python script should do>" in
   place of "tool"
 - when a choice is the user's to make: "ask": "<question>", "options": ["..", ".."],
-  "recommend": "<one option>" in place of "tool"
+  "recommend": "<one option>" in place of "tool". With nobody to answer, the run takes
+  the recommended option, so recommend one the run can carry out with what it has now,
+  never one that waits for the user to send values or files
 - once the goal is met and the report is written: {{"why": "...", "done": true}}
 
 Rules:

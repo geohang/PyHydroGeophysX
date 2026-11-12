@@ -573,6 +573,7 @@ def climate_blocker(config: Dict[str, Any]) -> Optional[str]:
 
 #: What each product a request can name is called in a report.
 PRODUCTS = {"water_content": "Water content", "climate": "Meteorological data",
+            "weather_comparison": "Comparison with the weather",
             "spatial_map": "Plan-view maps"}
 
 
@@ -591,6 +592,13 @@ def unmet_products(config: Dict[str, Any], results: Dict[str, Any],
     [('water_content', 'no resistivity model was recovered')]
     >>> unmet_products({"use_climate": True, "climate_config": {"coords": [-106.2, 41.4]}}, {})
     [('climate', None)]
+
+    A series retrieved is not the comparison the request asked for. A caller
+    whose results can hold one passes ``weather_comparison``, None when missing:
+
+    >>> unmet_products({"use_climate": True},
+    ...                {"climate_data": {"metadata": {}}, "weather_comparison": None})
+    [('weather_comparison', None)]
     """
     missing: List[Tuple[str, Optional[str]]] = []
     if not isinstance(results, dict):
@@ -605,6 +613,9 @@ def unmet_products(config: Dict[str, Any], results: Dict[str, Any],
             missing.append(("water_content", why.get("water_content")))
     if wants_climate(config) and not results.get("climate_data"):
         missing.append(("climate", why.get("climate") or climate_blocker(config)))
+    elif (wants_climate(config) and "weather_comparison" in results
+          and not results.get("weather_comparison")):
+        missing.append(("weather_comparison", why.get("weather_comparison")))
     # Asked of a sounding survey only: an ERT line answers "spatial" with its
     # section, and would otherwise be reported short of a map it never drew.
     if results.get("survey") and wants_spatial_map(config) and not results.get("map_figure"):
@@ -656,6 +667,10 @@ def unmet_requests(config: Dict[str, Any], results: Dict[str, Any],
         reason = str(reason or "").strip().rstrip(".")
         if product == "water_content":
             sentences.append("Water content was requested but this run produced none"
+                             + (f": {reason}." if reason else "."))
+        elif product == "weather_comparison":
+            sentences.append("A comparison with the weather was requested; the series was "
+                             "retrieved but not compared with the surveys"
                              + (f": {reason}." if reason else "."))
         elif product == "spatial_map":
             sentences.append("Plan-view maps of the spatial distribution were requested but "

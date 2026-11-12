@@ -424,6 +424,24 @@ def propose(ctx: RunContext, key: str, title: str, why: str, route_next: str,
     return accepted
 
 
+#: Longest option label a question shows; longer ones end at a word.
+OPTION_CHARS = 240
+
+
+def _option_label(option: str) -> str:
+    """The option as the user sees it, cut at a word with an ellipsis when too long.
+
+    >>> _option_label('Keep it short')
+    'Keep it short'
+    >>> _option_label('word ' * 80).endswith('word\u2026')
+    True
+    """
+    if len(option) <= OPTION_CHARS:
+        return option
+    cut = option[:OPTION_CHARS].rsplit(" ", 1)[0].rstrip(" ,;:")
+    return cut + "\u2026"
+
+
 def ask_choice(ctx: RunContext, question: str, options: Sequence[str],
                recommend: str = "", why: str = "") -> str:
     """Ask the user a question of the model's, and record the answer as guidance.
@@ -435,11 +453,20 @@ def ask_choice(ctx: RunContext, question: str, options: Sequence[str],
     'Archie'
     >>> print(ctx.guidance[-1])
     You asked: Archie or Waxman-Smits? The user chose: Archie (the default; nobody answered).
+
+    An option is never cut inside a word; a long one ends at a word with an
+    ellipsis, and the recommendation is matched to the option as written:
+
+    >>> long = 'Proceed with uncorrected models, flagging temperature and freezing effects ' * 4
+    >>> chosen = ask_choice(ctx, 'How?', [long, 'Stop'], recommend=long)
+    >>> chosen.endswith('\u2026') and chosen.split()[-2] in long.split()
+    True
     """
-    labels = [str(o)[:120] for o in options if str(o).strip()][:4]
+    given = [str(o).strip() for o in options if str(o).strip()][:4]
+    labels = [_option_label(option) for option in given]
     if len(labels) < 2:
         return ""
-    best = recommend if recommend in labels else labels[0]
+    best = labels[given.index(recommend.strip())] if recommend.strip() in given else labels[0]
     ids = [f"opt{i}" for i in range(len(labels))]
     answer = ctx.ask(question + (f"\n\nWhy this matters: {why}" if why else ""),
                      [{"id": i, "label": label + (" (recommended)" if label == best else ""),

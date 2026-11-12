@@ -16,7 +16,7 @@ from PyHydroGeophysX.qt_apps.agent.one_click_worker import OneClickWorker
 from PyHydroGeophysX.qt_apps.widgets import ai_presence as presence
 from PyHydroGeophysX.qt_apps.widgets.ai_presence import (AgentHeader, AgentTimeline,
                                                           FinishCard, LiveCanvas, RunRoute,
-                                                          SteerBar, usage_text)
+                                                          SteerBar, gist, usage_text)
 from PyHydroGeophysX.qt_apps.widgets import run_replay
 
 #: How many times a module is offered the run's data before giving up on it.
@@ -57,6 +57,25 @@ def _finish_message(status, warnings, incomplete):
             f'The run finished; {_count(len(warnings), "thing")} to check before relying '
             'on the results:')
     return head + ''.join(f'\n• {warning}' for warning in warnings)
+
+
+class _StatusLine(QLabel):
+    """The status line under the tabs: shows the gist of its text, all of it on hover.
+
+    It sits outside any scroll area, so a progress detail that carries a
+    written procedure or a proposed script would set the page's minimum height
+    and push the window off the screen. ``text()`` still returns the whole of
+    it, for the assistant and the finish message that read it.
+    """
+
+    def setText(self, text):  # noqa: N802 - Qt naming
+        self._full = str(text or '')
+        shown = gist(self._full)
+        super().setText(shown)
+        self.setToolTip(self._full if shown != self._full.strip() else '')
+
+    def text(self):
+        return getattr(self, '_full', super().text())
 
 
 class _FittedReportBrowser(QTextBrowser):
@@ -440,7 +459,7 @@ class OneClickModule(BaseModule):
         self.details.document().setMaximumBlockCount(3000)
         self.tabs.addTab(self.details, 'Raw log')
         layout.addWidget(self.tabs, 1)
-        self.status = QLabel('Ready · Select data and describe your goal.')
+        self.status = _StatusLine('Ready · Select data and describe your goal.')
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.live_detail = QLabel('Actual workflow events will appear here.')
@@ -1049,6 +1068,9 @@ class OneClickModule(BaseModule):
             if self._catalog:
                 payload['classification'] = self._catalog_rows()
             if settings.get('chat_context'):
+                # The run reads the attached files and reference excerpts with
+                # the request; its report quotes only what was asked.
+                payload['request_as_asked'] = payload['request']
                 payload['request'] += '\n\n' + settings['chat_context']
             payload['chat_reference_sources'] = settings.get('chat_reference_sources', [])
             worker = OneClickWorker(payload, self)

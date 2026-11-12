@@ -16,6 +16,7 @@ one interface - :mod:`._tdem_report`, :mod:`._seismic_report`,
     interpretation(results)  -> text or None
     recommendations(results, config)     -> [item]
     output_files(results)    -> [(path, contents)]
+    decisions(results, config, unit)     -> [item]   (optional)
 
 and this module lays them out: a report of its own, titled for one method or
 for several, or a section per method in an ERT report.
@@ -34,8 +35,9 @@ from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import _gpr_report, _gravmag_report, _mt_report, _seismic_report, _tdem_report
+from ._decisions import decisions_section
 from ._document import control_block, facts, numbered, renumber, table
-from ._report_text import length_unit, relative
+from ._report_text import length_unit, relative, strip_local_links
 
 #: In the order a report presents them.
 METHODS = (_seismic_report, _tdem_report, _mt_report, _gravmag_report, _gpr_report)
@@ -47,6 +49,30 @@ ARTIFACTS = tuple(module.ARTIFACT for module in METHODS)
 INDEPENDENT_DATA = ("**Test the models against independent data** - a borehole log, a well "
                     "or another method over the same ground - which settles what the "
                     "geophysics alone leaves open.")
+
+
+#: The same test, as an item of "Decisions for the geophysicist".
+INDEPENDENT_DECISION = ("**Independent data.** The models have not been tested against "
+                        "independent data. A borehole log, a well or another method over the "
+                        "same ground would settle what the geophysics alone leaves open.")
+
+
+def method_decisions(methods: Sequence[Tuple[Any, Mapping[str, Any]]],
+                     config: Optional[Mapping[str, Any]] = None, unit: str = "m",
+                     independent: bool = True) -> List[str]:
+    """Each method's items for "Decisions for the geophysicist", in report order.
+
+    ``independent`` adds the test against independent data when no method
+    named it.
+    """
+    items: List[str] = []
+    for module, results in methods:
+        decide = getattr(module, "decisions", None)
+        if decide is not None:
+            items += [item for item in decide(results, config or {}, unit) if item]
+    if independent and not any(item.startswith("**Independent data.**") for item in items):
+        items.append(INDEPENDENT_DECISION)
+    return list(dict.fromkeys(items))
 
 
 def present(artifacts: Mapping[str, Any]) -> List[Tuple[Any, Dict[str, Any]]]:
@@ -201,7 +227,8 @@ def survey_report(artifacts: Mapping[str, Any], config: Optional[Mapping[str, An
     rows += [("Report date", datetime.now().strftime("%Y-%m-%d %H:%M")),
              ("Prepared by", "PyHydroGeophysX multi-agent workflow"),
              ("Status", "Automated output - technical review required")]
-    narratives = [(module, results, module.interpretation(results)) for module, results in methods]
+    narratives = [(module, results, strip_local_links(module.interpretation(results) or "") or None)
+                  for module, results in methods]
     written = any(text for _, _, text in narratives)
     # A method that is processed rather than inverted (GPR) says so.
     title = (f"{_title(*methods[0])}: {getattr(methods[0][0], 'REPORT', 'Inversion Report')}"
@@ -234,8 +261,11 @@ def survey_report(artifacts: Mapping[str, Any], config: Optional[Mapping[str, An
         text if single else f"**{_title(module, results)}.** {text}"
         for text, module, results in confidence) + "\n"
 
+    # What the computation leaves to the geophysicist, apart from the results.
+    decisions = decisions_section(method_decisions(methods, config, unit))
+
     # One block of sections per method.
-    body: List[str] = [summary, not_delivered]
+    body: List[str] = [summary, decisions, not_delivered]
     produced_water = False
     for module, results, _ in info:
         water = module.water_content_section(results, water_steps, config, unit, output_dir,
@@ -261,7 +291,9 @@ def survey_report(artifacts: Mapping[str, Any], config: Optional[Mapping[str, An
                         for module, results, text in texts))
     items = [item for module, results in methods
              for item in quality_recommendations(results) + module.recommendations(results, config)]
-    body.append("## Recommendations\n\n" + numbered(list(dict.fromkeys(items + [INDEPENDENT_DATA]))))
+    # The test against independent data is a decision above, not repeated here.
+    body.append("## Recommendations\n\n" + numbered(list(dict.fromkeys(
+        items + ([] if decisions else [INDEPENDENT_DATA])))))
     files = [(path, text) for module, results in methods for path, text in module.output_files(results)]
     if files:
         body.append("## Appendix: Output Files\n\n"
