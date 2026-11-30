@@ -1171,7 +1171,10 @@ def test_a_3d_forward_over_a_thin_layer_reads_as_the_layered_earth(tmp_path):
     assert {-0.5, -1.0, -1.5, -2.0} <= set(levels)
     out = run_ert3d_forward(built["mesh"], built["electrodes"], scheme="wa", background_res=100.0,
                             noise=0.0, output_dir=str(tmp_path), zones=[layer])
-    rhoa = np.asarray(pg.load(out["data_file"])["rhoa"])
+    # Held in a name and copied: an array taken from a container that is let go
+    # at once views freed memory (it came back empty on Linux CI).
+    data = pg.load(out["data_file"])
+    rhoa = np.array(data["rhoa"], dtype=float)
     exact = VESModelling(ab2=np.array([3.0]), mn2=np.array([1.0])).response(
         pg.Vector([2.0, 10.0, 100.0]))[0]
     assert rhoa.size == 3 and np.allclose(rhoa, exact, rtol=0.03)
