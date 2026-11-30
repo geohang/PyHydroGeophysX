@@ -54,6 +54,8 @@ __all__ = [
     "set_section_axes",
     "section_label_pair",
     "pyqtgraph_length_axis",
+    "is_geographic_crs",
+    "geographic_aspect",
 ]
 
 #: International foot: exactly 0.3048 m.
@@ -139,6 +141,28 @@ def to_display_length(values: Any, unit: Optional[str] = None) -> Any:
     if np.isscalar(values):
         return float(values) * factor
     return np.asarray(values, dtype=float) * factor
+
+
+def is_geographic_crs(crs: Any) -> bool:
+    """Whether coordinates in ``crs`` are longitude and latitude in degrees.
+
+    EPSG:4326 and the other geographic systems pyproj knows; an empty or LOCAL
+    CRS is not. Without pyproj, the common names only.
+    """
+    text = str(crs or "").strip()
+    if not text or text.upper() == "LOCAL":
+        return False
+    try:
+        from pyproj import CRS
+
+        return bool(CRS.from_user_input(text).is_geographic)
+    except Exception:  # noqa: BLE001 - no pyproj, or a name it does not know
+        return text.upper().replace(" ", "") in ("EPSG:4326", "4326", "EPSG:4269", "WGS84")
+
+
+def geographic_aspect(latitude: Any) -> float:
+    """The plot aspect that draws a degree of longitude as short as it is on the ground."""
+    return 1.0 / max(float(np.cos(np.radians(np.nanmean(latitude)))), 0.05)
 
 
 def length_label(name: str, unit: Optional[str] = None) -> str:

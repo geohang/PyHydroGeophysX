@@ -105,6 +105,16 @@ class TDEMSurveyConfig:
     gate_quadrature_order: int = 8
     #: The recorded field: "b", or "dbdt" for its time derivative.
     receiver_type: str = "b"
+    #: Tilt of a vertical receiver coil in the source-receiver plane, in
+    #: degrees, positive when the coil's axis leans towards the transmitter (the
+    #: side of the coil facing the transmitter carried low). The coil then
+    #: records ``cos(a) * Bz + sin(a) * B_h``, ``B_h`` being the horizontal
+    #: field along the direction to the transmitter. By reciprocity a
+    #: transmitter loop tilted by the same angle towards the receiver gives the
+    #: same response, so one angle stands for either. At an offset receiver the
+    #: horizontal field is two to three times the vertical one at the earliest
+    #: gates, so ten degrees already lowers them by tens of percent.
+    receiver_tilt: float = 0.0
 
     def __post_init__(self):
         if self.source_location is None:
@@ -788,6 +798,31 @@ def _compiled_sigma_jacobian(simulation, model: np.ndarray) -> Optional[np.ndarr
     return simulation._project_to_data((summed @ W.T).T) @ simulation.sigmaDeriv
 
 
+def _tilted_components(config: TDEMSurveyConfig) -> Optional[List[Tuple[str, float]]]:
+    """(orientation, weight) of each field component a tilted vertical coil sees.
+
+    None for a level coil, or one that does not measure the vertical field. The
+    axis leans by ``receiver_tilt`` towards the transmitter, so the horizontal
+    weight lies along the receiver-to-source direction. At the centre of a loop
+    over a layered earth the horizontal field vanishes, and a tilt only scales
+    the vertical one.
+    """
+    tilt = float(getattr(config, "receiver_tilt", 0.0) or 0.0)
+    if not np.isfinite(tilt):
+        raise ValueError(f"receiver_tilt must be a finite angle in degrees, not {tilt}")
+    if tilt == 0.0 or str(config.receiver_orientation).lower() != "z":
+        return None
+    angle = np.radians(tilt)
+    towards = (np.asarray(config.source_location, dtype=float)[:2]
+               - np.asarray(config.receiver_location, dtype=float)[:2])
+    distance = float(np.hypot(*towards))
+    components = [("z", float(np.cos(angle)))]
+    if distance > 1e-9:
+        components += [(name, float(np.sin(angle) * share))
+                       for name, share in zip("xy", towards / distance) if abs(share) > 1e-12]
+    return components
+
+
 def _checked(product: str, compiled, reference, simulation, model: np.ndarray):
     """``compiled(simulation, model)``, compared once per process with ``reference``.
 
@@ -849,7 +884,10 @@ class TDEMForwardModeling:
         """
         self.thicknesses = np.asarray(thicknesses)
         self.n_layers = len(thicknesses) + 1
-        
+        #: Weights of the receivers that make up one tilted coil; None for a
+        #: coil measuring one component. Set by ``_create_survey``.
+        self._component_weights = None
+
         # Create or use provided survey
         if survey is not None:
             self.survey = survey
@@ -892,12 +930,20 @@ class TDEMForwardModeling:
                 else tdem.receivers.PointMagneticFluxDensity
             )
             self._sample_times, self._gate_weights = _analog_sampling(config)
+        # A tilted coil measures a mix of components, modelled as one receiver
+        # per component and summed in ``_combine_components``.
+        components = _tilted_components(config)
+        self._component_weights = (None if components is None
+                                   else np.array([w for _, w in components]))
+        orientations = ([config.receiver_orientation] if components is None
+                        else [name for name, _ in components])
         receiver_list = [
             receiver_cls(
                 config.receiver_location,
                 self._sample_times,
-                orientation=config.receiver_orientation
+                orientation=orientation
             )
+            for orientation in orientations
         ]
 
         # Create waveform. Measured turn-off nodes win over the named shapes:
@@ -977,9 +1023,17 @@ class TDEMForwardModeling:
                              self.simulation, np.asarray(sigma))
         if predicted is None:
             predicted = self.simulation.dpred(sigma)
-        predicted = np.asarray(predicted, dtype=float).ravel()
+        predicted = self._combine_components(np.asarray(predicted, dtype=float).ravel())
         weights = getattr(self, "_gate_weights", None)
         return predicted if weights is None else weights @ predicted
+
+    def _combine_components(self, values: np.ndarray) -> np.ndarray:
+        """Rows of a tilted coil's component receivers, summed into the coil's own."""
+        weights = getattr(self, "_component_weights", None)
+        if weights is None:
+            return values
+        blocks = np.split(values, weights.size, axis=0)
+        return sum(weight * block for weight, block in zip(weights, blocks))
 
     def sensitivity(self, conductivity: np.ndarray) -> np.ndarray:
         """Analytic d(response)/d(conductivity), averaged over the gate windows.
@@ -994,7 +1048,7 @@ class TDEMForwardModeling:
                             self.simulation, model)
         if jacobian is None:
             jacobian = self.simulation.getJ(model)
-        jacobian = np.asarray(jacobian, dtype=float)
+        jacobian = self._combine_components(np.asarray(jacobian, dtype=float))
         weights = getattr(self, "_gate_weights", None)
         return jacobian if weights is None else weights @ jacobian
     

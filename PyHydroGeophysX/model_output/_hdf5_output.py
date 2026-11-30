@@ -172,9 +172,11 @@ class HDF5ModelOutput(HydroModelOutput):
         mesh is followed; ``axes`` then picks the coordinates to use, e.g.
         ``"xz"`` for a 2-D section of a run one cell wide in y. Linear
         interpolation returns NaN outside the source convex hull. Nearest
-        interpolation extrapolates.
+        interpolation extrapolates. The triangulation (or nearest cells) of a
+        source and target set is kept for the next time step, since it does
+        not change from one step to the next; the values are griddata's.
         """
-        from scipy.interpolate import griddata
+        from PyHydroGeophysX.core.interpolation import _kept_griddata
 
         source = self.cell_centers if cell_centers is None else np.asarray(cell_centers, dtype=float)
         target = np.asarray(target_centers, dtype=float)
@@ -199,7 +201,7 @@ class HDF5ModelOutput(HydroModelOutput):
         valid = np.isfinite(values)
         if not np.any(valid):
             raise ValueError("No finite source values to interpolate")
-        return griddata(source[valid], values[valid], target, method=method)
+        return _kept_griddata(source[valid], values[valid], target, method=method)
 
 
 def resolve_field(container, variable, variable_map, aliases):

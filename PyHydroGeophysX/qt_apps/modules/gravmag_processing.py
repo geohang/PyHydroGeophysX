@@ -43,7 +43,6 @@ from PyHydroGeophysX.data_processing.gravmag import (
     qc_products,
 )
 from PyHydroGeophysX.forward.gravmag import forward_bodies
-from PyHydroGeophysX.inversion.gravmag import backend_status
 from PyHydroGeophysX.qt_apps import io_utils, theme
 from PyHydroGeophysX.qt_apps.modules.base import BaseModule, LogFn
 from PyHydroGeophysX.qt_apps.qt_utils import (
@@ -52,6 +51,7 @@ from PyHydroGeophysX.qt_apps.qt_utils import (
     make_double_spinbox,
     merged_row,
     select_directory,
+    set_in_range,
     set_rows_enabled,
 )
 from PyHydroGeophysX.qt_apps.widgets import colormaps as cmaps
@@ -60,7 +60,8 @@ from PyHydroGeophysX.qt_apps.widgets.color_range import ColorRange
 from PyHydroGeophysX.qt_apps.widgets.model3d_view import Model3DView
 from PyHydroGeophysX.qt_apps.widgets.quality_view import InversionQualityView
 from PyHydroGeophysX.qt_apps.widgets.run_controls import progress_with_stop
-from PyHydroGeophysX.qt_apps.workers import ProcessWorkflowWorker
+from PyHydroGeophysX.qt_apps.workers import ProcessProbeWorker, ProcessWorkflowWorker
+from PyHydroGeophysX.visualization.axis_units import to_display_length
 from PyHydroGeophysX.workflows import (
     ArtifactRef,
     WorkflowRunResult,
@@ -84,6 +85,10 @@ class GravMagProcessingModule(BaseModule):
         self._source_path: Optional[Path] = None
         self._inv_result: Optional[Dict[str, Any]] = None
         self._inv_worker: Optional[ProcessWorkflowWorker] = None
+        #: Whether the inversion backend can be imported, once a separate
+        #: process has tried (_refresh_backend_state); None until then.
+        self._backend: Optional[Dict[str, Any]] = None
+        self._backend_probe: Optional[ProcessProbeWorker] = None
         self._inv_busy: Optional[BusyStateController] = None
         self._gravmag_recipe_path: str = ""
         # The anomaly maps' colour map, chosen beside the QC map and kept for the
@@ -170,10 +175,16 @@ class GravMagProcessingModule(BaseModule):
         load_btn.setProperty("primary", True)
         load_btn.setIcon(theme.icon("fa5s.folder-open", color="#ffffff"))
         load_btn.clicked.connect(self._load)
+        example_btn = QPushButton("Use example")
+        example_btn.setIcon(theme.icon("fa5s.box-open"))
+        example_btn.setToolTip(
+            "Load the bundled example for the field type chosen below: the Bushveld "
+            "gravity disturbance, or the Britain aeromagnetic anomaly.")
+        example_btn.clicked.connect(lambda _checked=False: self._load_example())
         fmt_btn = QPushButton("Data format")
         fmt_btn.setIcon(theme.icon("fa5s.file-alt"))
         fmt_btn.clicked.connect(self._show_format_help)
-        row.addWidget(load_btn); row.addWidget(fmt_btn)
+        row.addWidget(load_btn); row.addWidget(example_btn); row.addWidget(fmt_btn)
         v.addLayout(row)
 
         krow = QFormLayout()
@@ -231,8 +242,8 @@ class GravMagProcessingModule(BaseModule):
 
         self._detrend = self._ispin(1, 0, 3)
         self._detrend.setToolTip("Remove a polynomial regional trend before inverting "
-                                 "(0 = none, 1 = linear, 2 = quadratic). Inversion works on "
-                                 "the residual anomaly.")
+                                 "(0 = none, 1 = linear, 2 = quadratic, 3 = cubic). Inversion "
+                                 "works on the residual anomaly.")
         self._inv_nxy = self._ispin(22, 8, 40)
         self._inv_nz = self._ispin(12, 4, 30)
         # The mesh sets how many stations fit in memory, which the line
@@ -578,9 +589,44 @@ class GravMagProcessingModule(BaseModule):
         except Exception as exc:  # noqa: BLE001
             self.log(f"Could not export GravMag processing recipe: {exc}", "warn")
 
+    def _draw_qc_line(self) -> None:
+        """Stations on one line have no map: draw the three fields as a profile."""
+        profile = self._qc["profile"]
+        distance = np.asarray(profile["distance"], dtype=float)
+        unit = self._field_unit()
+        self._qc_image.clear()
+        self._qc_stations.setData([], [])
+        self._qc_picks_item.setData([], [])
+        self._qc_plot.setTitle("The stations lie on one line: there is no map")
+        self._profile_plot.clear()
+        for name, colour, style in (("Observed", "#222222", Qt.SolidLine),
+                                    ("Regional", "#8e8e93", Qt.DashLine),
+                                    ("Residual", "#007aff", Qt.SolidLine)):
+            # Metres: the axis ticks them in the studio's length unit.
+            self._profile_plot.plot(
+                distance, profile["fields"][name],
+                pen=pg.mkPen(colour, width=2, style=style))
+        self._profile_plot.setLabel("left", f"Anomaly ({unit})")
+        self._profile_plot.setTitle(
+            "<span style='color:#222222'>Observed</span> · "
+            "<span style='color:#8e8e93'>Regional (dashed)</span> · "
+            "<span style='color:#007aff'>Residual</span>")
+        stats = self._qc["stats"]["Residual"]
+        span = to_display_length(float(distance[-1]))
+        self._qc_stats.setText(
+            f"{distance.size} stations on one line {span:,.0f} {length_units.current()} "
+            f"long, so there is no map: the profile below shows the observed field, its "
+            f"degree-{self._qc['detrend']} regional trend and the residual along the line. "
+            f"Residual: min {stats['min']:.4g}, max {stats['max']:.4g}, "
+            f"std {stats['std']:.4g} {unit}.")
+
     def _draw_qc(self, auto_range: bool = False) -> None:
         if self._qc is None:
             return
+        if self._qc.get("line"):
+            self._draw_qc_line()
+            return
+        self._profile_plot.setTitle(None)
         field_name = self._qc_field.currentText()
         grid = self._qc["grids"][field_name]
         xx, yy, zz = grid["xx"], grid["yy"], grid["zz"]
@@ -648,7 +694,7 @@ class GravMagProcessingModule(BaseModule):
             self._profile_plot.clear()
 
     def _on_qc_map_click(self, event) -> None:
-        if not self._profile_pick.isChecked() or self._qc is None:
+        if not self._profile_pick.isChecked() or self._qc is None or self._qc.get("line"):
             return
         if event.button() != Qt.LeftButton or not self._qc_plot.sceneBoundingRect().contains(event.scenePos()):
             return
@@ -661,18 +707,54 @@ class GravMagProcessingModule(BaseModule):
             self._update_qc_profile()
 
     def _update_qc_profile(self) -> Optional[Dict[str, np.ndarray]]:
-        if self._qc is None or len(self._qc_picks) != 2:
+        if self._qc is None or self._qc.get("line") or len(self._qc_picks) != 2:
             return None
-        profile = extract_profile(self._qc["grids"][self._qc_field.currentText()],
-                                  self._qc_picks[0], self._qc_picks[1])
+        try:
+            profile = extract_profile(self._qc["grids"][self._qc_field.currentText()],
+                                      self._qc_picks[0], self._qc_picks[1])
+        except ValueError as exc:
+            # Both ends picked off the map: said, and the picks cleared.
+            self.log(str(exc), "warn")
+            self._clear_qc_profile()
+            return None
         self._profile_plot.clear()
         self._profile_plot.plot(profile["distance"], profile["value"], pen=pg.mkPen("#007aff", width=2))
         return profile
 
+    def _backend_status(self) -> Dict[str, Any]:
+        if self._backend is None:
+            return {"available": False, "pending": True,
+                    "error": "Checking SimPEG in a separate process; retry when the check finishes."}
+        return self._backend
+
+    def _backend_checked(self, result) -> None:
+        self._backend = {"available": bool(result.get("available")),
+                         "error": str(result.get("error") or "")}
+        self._refresh_backend_state()
+
+    def _backend_check_failed(self, error: str) -> None:
+        self._backend = {"available": False, "error": str(error)}
+        self._refresh_backend_state()
+
     def _refresh_backend_state(self) -> bool:
-        status = backend_status()
+        """Check the inversion backend outside the GUI process, once per page.
+
+        Importing SimPEG to see whether it is there held the window for a second
+        when the page was first opened, and several on a cold disk; the
+        inversion itself runs in a process of its own and never needed it here.
+        """
+        if self._backend is None and self._backend_probe is None:
+            worker = ProcessProbeWorker("PyHydroGeophysX.qt_apps.gravmag_probe", parent=self)
+            self._backend_probe = worker
+            worker.succeeded.connect(self._backend_checked)
+            worker.failed.connect(self._backend_check_failed)
+            self.register_worker(worker, "Checking the inversion backend").start()
+        status = self._backend_status()
         available = bool(status["available"])
-        if available:
+        if status.get("pending"):
+            self._backend_label.setText("Checking SimPEG backend… You can keep using the studio.")
+            theme.set_tone(self._backend_label, None)
+        elif available:
             self._backend_label.setText("Ready: SimPEG potential-field backend available.")
             theme.set_tone(self._backend_label, "ok")
         else:
@@ -740,6 +822,7 @@ class GravMagProcessingModule(BaseModule):
         try:
             table = io_utils.load_xyz_table(path, min_cols=3)
         except Exception as exc:  # noqa: BLE001
+            self.log(f"Could not load the {kind} example: {exc}", "error")
             return {"status": "failed", "error": f"Could not load example: {exc}"}
         if not self._set_station_data(table, path):
             return {"status": "failed", "error": "Wait for the current inversion before replacing station data."}
@@ -865,10 +948,16 @@ class GravMagProcessingModule(BaseModule):
         if vals is None or self._x is None:
             self.log("Load station data first.", "warn")
             return
-        status = backend_status()
+        status = self._backend_status()
         if not status["available"]:
             self.log(f"3D inversion unavailable: {status['error']}", "warn")
             self._refresh_backend_state()
+            return
+        if self._rel_error.value() <= 0 and self._noise_floor.value() <= 0:
+            # Every datum's error would be 0 wherever the anomaly is: the run died
+            # with the reason only in its log file.
+            self.log("Set a relative error or a noise floor above 0: the data errors "
+                     "cannot all be 0.", "warn")
             return
         kind = self._kind.currentText()
         field = None
@@ -970,8 +1059,15 @@ class GravMagProcessingModule(BaseModule):
         self._tabs.setCurrentWidget(self._model_view)
         rng = result.get("model_range", [0.0, 0.0]); chi2 = result.get("chi2")
         chi_txt = f", chi2={chi2:.1f}" if isinstance(chi2, float) and chi2 == chi2 else ""
+        status = dict(result.get("beta") or {}).get("status")
+        # A β search that did not reach its χ² target (56.8 for 1 on the example)
+        # is not a success: say so where the run says it is done.
+        missed = status == "best_effort"
         self.log(f"3D {result['kind']} inversion complete: {result['n_cells']} cells, "
-                 f"model {rng[0]:.3g}..{rng[1]:.3g}{chi_txt}.", "success")
+                 f"model {rng[0]:.3g}..{rng[1]:.3g}{chi_txt}"
+                 + (f" - the β search did not reach the χ² target "
+                    f"({dict(result.get('beta') or {}).get('reason') or 'trials used up'})"
+                    if missed else "") + ".", "warn" if missed else "success")
         for warning in result.get("warnings") or []:
             self.log(str(warning), "warn")
         beta = dict(result.get("beta") or {})
@@ -1076,7 +1172,9 @@ class GravMagProcessingModule(BaseModule):
                 {"name": "extract_profile", "args": {"point1": "[x, y]", "point2": "[x, y]"},
                  "desc": "Extract a profile through the current QC map between two map points."},
                 {"name": "run_forward_bodies", "args": {"bodies": "list[object]"},
-                 "desc": "Agent-only analytic forward model: gravity sphere/prism or magnetic sphere bodies."},
+                 "desc": ("Agent-only analytic forward model: gravity sphere/prism or magnetic sphere "
+                          "bodies. A gravity body takes density_contrast in kg/m^3 (or density in "
+                          "g/cc); a magnetic one takes susceptibility (SI).")},
                 {"name": "run_inversion", "args": {},
                  "desc": ("Run a SimPEG 3D inversion of the uploaded field (gravity → density, "
                           "magnetics → susceptibility). A regional trend of the chosen degree is "
@@ -1113,7 +1211,7 @@ class GravMagProcessingModule(BaseModule):
             "source": str(self._source_path or ""),
             "stations": int(self._x.size) if self._x is not None else 0,
             "has_station_elevation": self._z is not None,
-            "backend": backend_status(),
+            "backend": self._backend_status(),
         }
 
     def _agent_load(self, path: Any) -> Dict[str, Any]:
@@ -1146,7 +1244,7 @@ class GravMagProcessingModule(BaseModule):
     def _agent_run_inversion(self) -> Dict[str, Any]:
         if self._x is None or self._fields.get("Observed") is None:
             return {"status": "failed", "error": "Load station data first."}
-        backend = backend_status()
+        backend = self._backend_status()
         if not backend["available"]:
             self._refresh_backend_state()
             return {"status": "failed", "error": f"Gravity/magnetics backend unavailable: {backend['error']}",
@@ -1159,23 +1257,23 @@ class GravMagProcessingModule(BaseModule):
         if not isinstance(params, dict):
             return {"status": "failed", "error": "Provide 'params' as a JSON object."}
         handlers = {
-            "detrend": lambda v: self._detrend.setValue(int(v)),
-            "lateral_cells": lambda v: self._inv_nxy.setValue(int(v)),
-            "depth_cells": lambda v: self._inv_nz.setValue(int(v)),
-            "max_iterations": lambda v: self._inv_iter.setValue(int(v)),
-            "station_elevation": lambda v: self._station_z.setValue(float(v)),
-            "relative_error": lambda v: self._rel_error.setValue(float(v)),
-            "noise_floor": lambda v: self._noise_floor.setValue(float(v)),
-            "max_stations": lambda v: self._max_stations.setValue(int(v)),
-            "field_strength": lambda v: self._B0.setValue(float(v)),
-            "field_inclination": lambda v: self._inc.setValue(float(v)),
-            "field_declination": lambda v: self._dec.setValue(float(v)),
+            "detrend": lambda v: set_in_range(self._detrend, v, int),
+            "lateral_cells": lambda v: set_in_range(self._inv_nxy, v, int),
+            "depth_cells": lambda v: set_in_range(self._inv_nz, v, int),
+            "max_iterations": lambda v: set_in_range(self._inv_iter, v, int),
+            "station_elevation": lambda v: set_in_range(self._station_z, v),
+            "relative_error": lambda v: set_in_range(self._rel_error, v),
+            "noise_floor": lambda v: set_in_range(self._noise_floor, v),
+            "max_stations": lambda v: set_in_range(self._max_stations, v, int),
+            "field_strength": lambda v: set_in_range(self._B0, v),
+            "field_inclination": lambda v: set_in_range(self._inc, v),
+            "field_declination": lambda v: set_in_range(self._dec, v),
             "solver": lambda v: self._set_solver(str(v)),
-            "sensitivity_power": lambda v: self._sens_power.setValue(float(v)),
+            "sensitivity_power": lambda v: set_in_range(self._sens_power, v),
             "auto_beta": lambda v: self._auto_beta.setChecked(bool(v)),
-            "target_chi2": lambda v: self._gm_target_chi2.setValue(float(v)),
-            "chi2_tolerance": lambda v: self._gm_chi2_tol.setValue(float(v)),
-            "max_beta_trials": lambda v: self._beta_trials.setValue(int(v)),
+            "target_chi2": lambda v: set_in_range(self._gm_target_chi2, v),
+            "chi2_tolerance": lambda v: set_in_range(self._gm_chi2_tol, v),
+            "max_beta_trials": lambda v: set_in_range(self._beta_trials, v, int),
         }
         applied: Dict[str, Any] = {}
         ignored: Dict[str, str] = {}
@@ -1210,11 +1308,17 @@ class GravMagProcessingModule(BaseModule):
             self._refresh_qc()
             if self._qc is None:
                 raise ValueError("QC products are unavailable.")
+            if self._qc.get("line"):
+                raise ValueError(
+                    "The stations lie on one line, so there is no map to cut a profile "
+                    "through; the Data QC tab already shows the profile along the line.")
             profile = extract_profile(self._qc["grids"][self._qc_field.currentText()], p1, p2)
         except Exception as exc:  # noqa: BLE001
             return {"status": "failed", "error": str(exc)}
         finite = np.asarray(profile["value"], dtype=float)
+        # A line only partly on the map has NaN samples beyond its edge.
         return {"status": "ok", "n_samples": int(finite.size),
+                "n_on_map": int(np.count_nonzero(np.isfinite(finite))),
                 "min": float(np.nanmin(finite)), "max": float(np.nanmax(finite))}
 
     def _agent_forward_bodies(self, bodies: Any) -> Dict[str, Any]:

@@ -47,8 +47,14 @@ def map_coordinates(xy, crs):
     return mapped, 'geographic'
 
 
-def place_profile(distance, start, bearing, controls=None):
-    """Place metre chainages on a straight line or an explicit distance/x/y table."""
+def place_profile(distance, start, bearing, controls=None, extend=False):
+    """Place metre chainages on a straight line or an explicit distance/x/y table.
+
+    With ``extend``, a profile longer than its control points continues
+    straight along their first and last segments, by no more than the
+    controls' own length at either end (more than that, and the two are
+    unlikely to share a distance origin).
+    """
     distance = np.asarray(distance, dtype=float).ravel()
     if not distance.size or not np.isfinite(distance).all():
         raise ValueError('Profile distances must be finite.')
@@ -57,9 +63,23 @@ def place_profile(distance, start, bearing, controls=None):
         if (controls.ndim != 2 or controls.shape[1] != 3 or len(controls) < 2
                 or not np.isfinite(controls).all() or np.any(np.diff(controls[:, 0]) <= 0)):
             raise ValueError('Control CSV needs increasing distance,x,y rows (at least two).')
-        if distance.min() < controls[0, 0] or distance.max() > controls[-1, 0]:
+        d = controls[:, 0]
+        outside = distance.min() < d[0] or distance.max() > d[-1]
+        if outside and not extend:
             raise ValueError('Control distances must span the full profile distance range.')
-        return np.column_stack([np.interp(distance, controls[:, 0], controls[:, i]) for i in (1, 2)])
+        if outside and max(d[0] - distance.min(), distance.max() - d[-1]) > d[-1] - d[0]:
+            raise ValueError(f'The profile spans {distance.min():g}–{distance.max():g} m, far past '
+                             f'its control points ({d[0]:g}–{d[-1]:g} m): check that both '
+                             'measure distance from the same point.')
+        placed = []
+        for i in (1, 2):
+            values = np.interp(distance, d, controls[:, i])
+            # Past either end, along that end's segment (none when within the controls).
+            for side, a, b in ((distance < d[0], 0, 1), (distance > d[-1], -2, -1)):
+                slope = (controls[b, i] - controls[a, i]) / (d[b] - d[a])
+                values[side] = controls[a, i] + (distance[side] - d[a]) * slope
+            placed.append(values)
+        return np.column_stack(placed)
     start = np.asarray(start, dtype=float)
     if start.shape != (2,) or not np.isfinite(start).all() or not np.isfinite(bearing):
         raise ValueError('Start coordinate and bearing must be finite.')
@@ -187,13 +207,103 @@ def volume_snapshot(mesh, values, method, title='', units=None, columns=40, laye
 def point_snapshot(xy, values, method, units, label=None):
     """A scalar station/grid product for any geophysical method, without regridding."""
     xy, values = np.asarray(xy, dtype=float), np.asarray(values, dtype=float).ravel()
-    if xy.shape != (len(values), 2) or not len(values) or not np.isfinite(xy).all():
+    if xy.shape != (len(values), 2) or not len(values):
         raise ValueError('Point products need one x,y position for every value.')
+    unplaced = ~np.isfinite(xy).all(axis=1)
+    if unplaced.any():
+        raise ValueError(f'{int(unplaced.sum())} of {len(values)} points have no x,y position '
+                         '(blank or not a number; first at data row '
+                         f'{int(np.flatnonzero(unplaced)[0]) + 1}). Fix or remove those rows.')
     if not np.isfinite(values).any():
         raise ValueError('No finite values in this product.')
     return ({'kind': 'points', 'method': str(method), 'units': str(units),
              'label': label or str(method)},
             {'survey_xy': xy, 'values': values, 'distance': np.arange(len(values), dtype=float)})
+
+
+def read_point_csv(path):
+    """The positions and values of a point-product table: columns x, y and value.
+
+    Also read as x, y, value: easting/northing, lon/lat (any case, spaces and
+    punctuation ignored). Table and columns are read as the Boreholes tables
+    are: the delimiter, a decimal comma and an instrument file's Latin-1 text
+    handled, and a missing column named with the columns found. A blank or
+    non-numeric x or y is left as NaN for ``point_snapshot`` to count.
+    """
+    import pandas as pd
+
+    from PyHydroGeophysX.data_processing.boreholes import _columns
+    from PyHydroGeophysX.data_processing.table_io import read_table
+
+    frame = read_table(path)
+    found = _columns(frame, ('x', 'y', 'value'), (), 'point product')
+    columns = {key: pd.to_numeric(frame[name], errors='coerce').to_numpy(dtype=float)
+               for key, name in found.items()}
+    return np.column_stack([columns['x'], columns['y']]), columns['value']
+
+
+def known_projected_crs(entries):
+    """The first projected CRS the map's layers were placed in, or ''."""
+    for entry in entries:
+        crs = str(entry.get('crs', '')).strip()
+        if crs and crs.upper() not in ('LOCAL', 'EPSG:4326', '4326'):
+            return crs
+    return ''
+
+
+def local_placement_hint(xy, crs, known=''):
+    """Why coordinates about to be placed as LOCAL look wrong, or '' when they do not.
+
+    LOCAL is the project's own small metre frame. Map coordinates in the millions
+    (UTM northings) or longitude and latitude placed there put the layer far
+    from everything else, which the map then draws without a word. ``known`` is
+    a projected CRS other layers of the project use, offered as the likely one.
+    """
+    if str(crs).strip().upper() != 'LOCAL':
+        return ''
+    xy = np.asarray(xy, dtype=float).reshape(-1, 2)
+    xy = xy[np.isfinite(xy).all(axis=1)]
+    if not len(xy):
+        return ''
+    middle, reach = np.median(xy, axis=0), float(np.abs(xy).max())
+    extent = float(np.ptp(xy, axis=0).max())
+    if reach >= 1e5:
+        advice = (f'{known}, the CRS other layers of this project use' if known else
+                  'EPSG:326xx (WGS 84 / UTM zone xx) or EPSG:269xx (NAD83 / UTM zone xx), '
+                  'the zone being the one the survey was made in')
+        return (f'These coordinates (x near {middle[0]:,.0f}, y near {middle[1]:,.0f}) look like '
+                'projected map coordinates in metres, but LOCAL places them '
+                f'{reach / 1000:,.0f} km from the local origin, where they will not '
+                f'line up with anything. Place them in the CRS they are in, such as {advice}.')
+    if np.all(np.abs(xy[:, 0]) <= 180) and np.all(np.abs(xy[:, 1]) <= 90) and extent < 1.0:
+        return ('These coordinates look like longitude and latitude in degrees, but LOCAL '
+                'reads them as metres. Place them as EPSG:4326.')
+    return ''
+
+
+def emi_snapshot(survey, component='conductivity', mode='V', label=None):
+    """One product of a ground conductivity survey (:func:`read_geonics_g31`) as points.
+
+    ``component`` is ``'conductivity'`` or ``'inphase'``, ``mode`` the dipole
+    mode (``'V'`` or ``'H'``): the two modes see different depths, so they are
+    never one layer. Each reading sits at its GPS longitude and latitude; a
+    reading without a position is left out, and counted in the meta's ``unplaced``.
+    """
+    from PyHydroGeophysX.data_processing.emi import MODES, UNITS
+
+    if component not in UNITS or mode not in MODES:
+        raise ValueError("Choose 'conductivity' or 'inphase', in mode 'V' or 'H'.")
+    in_mode = np.asarray(survey['mode']) == mode
+    keep = in_mode & np.isfinite(survey['longitude']) & np.isfinite(survey['latitude'])
+    if not keep.any():
+        raise ValueError(f'No {MODES[mode]} reading in {survey["file"]} has a GPS position.')
+    xy = np.column_stack([survey['longitude'][keep], survey['latitude'][keep]])
+    name = 'apparent conductivity' if component == 'conductivity' else 'in-phase'
+    meta, arrays = point_snapshot(xy, survey[component][keep], 'EM', UNITS[component],
+                                  label or f'{Path(survey["file"]).stem} EM31 {name}, {MODES[mode]}')
+    meta.update(suggested_crs='EPSG:4326', source_file=survey['file'],
+                unplaced=int(np.count_nonzero(in_mode & ~keep)))
+    return meta, arrays
 
 
 def section_snapshot(x_edges, depth_edges, values, method, units, label=None):

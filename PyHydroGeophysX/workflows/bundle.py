@@ -25,7 +25,8 @@ def export_workflow_bundle(
     ``<stem>_recipe.json``
         The run configuration, the single source both generators read from.
     ``run_<stem>.py``
-        A runner that calls the workflow engine, for a byte-identical rerun.
+        A runner that calls the workflow engine with the recipe, to rerun the
+        run as it was (multithreaded solvers differ in the last digits).
     ``<stem>_walkthrough.py`` and ``<stem>_walkthrough.ipynb``
         The same run written as domain-level calls with named parameters and
         prose, for reading, teaching and editing.

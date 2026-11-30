@@ -210,6 +210,13 @@ def _tdem_config(geom: Dict[str, Any], times: np.ndarray):
 
     tx_h = _height("tx_height")
     rx_h = _height("rx_height")
+    # Degrees, the coil's axis leaning towards the loop; see
+    # ``TDEMSurveyConfig.receiver_tilt``. A reader writes NaN for "not recorded".
+    try:
+        tilt = float(geom.get("rx_tilt", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        tilt = 0.0
+    tilt = tilt if np.isfinite(tilt) else 0.0
     return TDEMSurveyConfig(
         source_location=np.array([0.0, 0.0, tx_h]),
         source_radius=float(geom.get("source_radius", 10.0)),
@@ -246,6 +253,7 @@ def _tdem_config(geom: Dict[str, Any], times: np.ndarray):
         receiver_location=np.array([sep, 0.0, rx_h]),
         receiver_orientation=str(geom.get("orientation", "z")),
         receiver_type=str(geom.get("receiver_type", "b")),
+        receiver_tilt=tilt,
         times=times,
         waveform_type=str(geom.get("waveform", "step_off")),
     )

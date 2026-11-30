@@ -5,12 +5,22 @@ from __future__ import annotations
 import datetime as _dt
 import json as _json
 import math as _math
+import os as _os
 from collections.abc import Mapping as _Mapping
 from pathlib import Path as _Path
 
 
 def noop(*_args, **_kwargs) -> None:
     return None
+
+
+def passes_windows_path_limit(folder, room: int) -> bool:
+    """Whether files ``room`` characters below ``folder`` would pass Windows' 260.
+
+    Python and PyGIMLi (through the narrow C runtime) cannot open such a path
+    unless long paths are enabled. Always False off Windows.
+    """
+    return _os.name == "nt" and len(str(folder)) + int(room) >= 260
 
 
 def json_safe(value, *, array_limit=None):

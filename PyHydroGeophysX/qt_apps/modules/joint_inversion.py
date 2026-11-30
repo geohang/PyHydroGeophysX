@@ -38,9 +38,11 @@ from PyHydroGeophysX.inversion.joint_api import (
     JointInversionResult,
     get_joint_capability,
     get_joint_capabilities,
+    normalize_joint_pair,
     pair_joint_soundings,
     split_joint_soundings,
     validate_profile_interface,
+    validate_profile_overlap,
 )
 from PyHydroGeophysX.data_processing.joint_io import save_joint_observations
 from PyHydroGeophysX.data_processing import em1d as em_data
@@ -183,6 +185,10 @@ class JointInversionModule(BaseModule):
             icon = "fa5s.check" if state == "done" else _ICONS[index]
             color = "#ffffff" if state != "inactive" else _P["muted"]
             chip.setIcon(theme.icon(icon, color=color))
+        # Loading data or validating completes the step on screen, so Next
+        # follows the status here, not only when the step changes.
+        if hasattr(self, "_next"):
+            self._next.setEnabled(self._current < len(_STEPS) - 1 and done[self._current])
 
     def _build_nav(self) -> QHBoxLayout:
         layout = QHBoxLayout()
@@ -659,14 +665,18 @@ class JointInversionModule(BaseModule):
             self._validated = False; self.log("Load both observed datasets first.", "warn"); return
         try:
             if pair == ("ERT", "SRT"):
-                extents = []
+                # Both lines on the same stretch of ground: the same x, and the
+                # same elevation datum along it (z offsets included).
+                surfaces = []
                 for method in pair:
                     positions = self._data[method].sensorPositions()
-                    offset = self._ert_x.value() if method == "ERT" else self._srt_x.value()
-                    xs = np.asarray([float(position.x()) + offset for position in positions])
-                    extents.append((float(xs.min()), float(xs.max())))
-                if min(extents[0][1], extents[1][1]) <= max(extents[0][0], extents[1][0]):
-                    raise ValueError("ERT and SRT profile ranges do not overlap.")
+                    x_offset, z_offset = ((self._ert_x.value(), self._ert_z.value())
+                                          if method == "ERT"
+                                          else (self._srt_x.value(), self._srt_z.value()))
+                    surfaces.append((
+                        np.asarray([float(position.x()) + x_offset for position in positions]),
+                        np.asarray([float(position.y()) + z_offset for position in positions])))
+                validate_profile_overlap(*surfaces)
                 parameters = self._collect_parameters()
                 interface = parameters.get("interface_coords")
                 if self._strategy.currentData() == "sequential_structure" and interface is not None:
@@ -1021,6 +1031,7 @@ class JointInversionModule(BaseModule):
         self._run_busy.start()
         self._progress.setVisible(True); self._progress.setRange(0, 0)
         self._run_status.setText("Starting joint inversion…")
+        theme.set_tone(self._run_status, None)
         # In a process of its own, so the window keeps painting through both
         # methods' solves; the result object comes back through files.
         worker = ProcessWorkflowWorker(recipe_path, run.run_dir, run.outputs_dir,
@@ -1081,7 +1092,14 @@ class JointInversionModule(BaseModule):
                     metadata={"strategy": result.strategy, "chi2": result.chi2},
                     resource_id=f"joint:{str(resource_method).lower()}:latest",
                 )
+        for text in result.warnings:
+            self.log(text, "warn")
         self.log(f"{result.methods[0]} + {result.methods[1]} joint inversion complete.", "success")
+        count = len(result.warnings)
+        self._run_status.setText(
+            f"Finished with {count} warning{'s' if count != 1 else ''}, listed in the Overview."
+            if count else "Finished. The models are on the Models tab.")
+        theme.set_tone(self._run_status, "warn" if count else "ok")
         self._go_to(5)
         self.offer_map_export()
 
@@ -1239,12 +1257,14 @@ class JointInversionModule(BaseModule):
         used.add(panel)
         return cmaps.to_matplotlib(self._model_colours[panel].set_target(key, default))
 
-    def _panel_limits(self, panel: int, name: str, values) -> Tuple[Optional[float], Optional[float]]:
+    def _panel_limits(self, panel: int, name: str, values,
+                      log: bool = False) -> Tuple[Optional[float], Optional[float]]:
         """Colour limits for panel ``panel`` drawing model ``name`` from ``values``.
 
         The limits typed in while that panel's "Lock range" is ticked, or the
         range of ``values``. A lock holds while the panel shows the same model,
-        through redraws and a re-run, and is let go when it shows another.
+        through redraws and a re-run, and is let go when it shows another. On a
+        log scale (resistivity) both limits stay above zero.
         """
         limits = self._model_ranges[panel]
         if self._model_quantities[panel] != name:
@@ -1253,10 +1273,30 @@ class JointInversionModule(BaseModule):
             limits.unlock()
             limits.blockSignals(False)
         finite = np.asarray(values, dtype=float).ravel()
-        finite = finite[np.isfinite(finite)]
+        finite = finite[np.isfinite(finite) & (finite > 0.0 if log else True)]
         if not finite.size:
             return None, None
-        return limits.limits(float(finite.min()), float(finite.max()))
+        low, high = limits.limits(float(finite.min()), float(finite.max()))
+        if log and low <= 0.0:          # a typed limit a log scale has no colour for
+            low, high = float(finite.min()), float(finite.max())
+        return low, high
+
+    @staticmethod
+    def _model_mesh(result: JointInversionResult, method: str, values) -> Any:
+        """The mesh ``values`` were solved on, or None when none was kept for them.
+
+        The two models of a sequential run live on different meshes (the ERT
+        model on the constrained one, the SRT velocities on the one the travel
+        times were inverted on), so each is drawn on the mesh whose cell count
+        it matches rather than on the ERT mesh.
+        """
+        candidates = [result.meta.get("srt_mesh")] if method == "SRT" else []
+        candidates.append(result.meta.get("mesh"))
+        size = int(np.size(values))
+        for mesh in candidates:
+            if mesh is not None and int(mesh.cellCount()) == size:
+                return mesh
+        return None
 
     def _on_model_colormap_changed(self, _name: str = "") -> None:
         """Redraw the models on screen in the new colours; nothing is re-inverted."""
@@ -1278,18 +1318,28 @@ class JointInversionModule(BaseModule):
                                      elevation_name="Elevation / z")
                     axis.legend(); axis.set_title("Sequential structural constraint")
                     continue
-                try:
-                    import pygimli as pg
-                    low, high = self._panel_limits(index - 1, method, values)
-                    pg.show(mesh, values, ax=axis,
-                            label="Resistivity (Ω m)" if method == "ERT" else "Velocity (m/s)",
-                            cMap=self._panel_colormap(index - 1, method, coloured),
-                            cMin=low, cMax=high)
-                    # pyGIMLi's own labels are always in metres.
-                    set_section_axes(axis, mesh=mesh, xlabel="Profile distance",
-                                     elevation_name="Elevation / z")
-                except Exception:
-                    axis.plot(values); axis.set_xlabel("Cell index")
+                model_mesh = self._model_mesh(result, method, values)
+                if model_mesh is None:
+                    axis.text(0.5, 0.5, f"The {method} model has {values.size} values, but "
+                              "no mesh of that size was kept to draw them on.",
+                              ha="center", va="center", wrap=True, transform=axis.transAxes)
+                    axis.set_axis_off()
+                else:
+                    try:
+                        import pygimli as pg
+                        # Resistivity on a log scale, as the ERT page draws it.
+                        log = method == "ERT"
+                        low, high = self._panel_limits(index - 1, method, values, log=log)
+                        pg.show(model_mesh, values, ax=axis,
+                                label="Resistivity (Ω m)" if log else "Velocity (m/s)",
+                                cMap=self._panel_colormap(index - 1, method, coloured),
+                                cMin=low, cMax=high, logScale=log)
+                        # pyGIMLi's own labels are always in metres.
+                        set_section_axes(axis, mesh=model_mesh, xlabel="Profile distance",
+                                         elevation_name="Elevation / z")
+                    except Exception as exc:  # noqa: BLE001
+                        self.log(f"Could not draw the {method} model as a section: {exc}", "warn")
+                        axis.plot(values); axis.set_xlabel("Cell index")
                 axis.set_title(f"{method} joint model")
         elif result.methods == ("Gravity", "Magnetics"):
             edges = tuple(np.asarray(item, dtype=float) for item in result.meta.get("edges", ()))
@@ -1327,10 +1377,12 @@ class JointInversionModule(BaseModule):
                 axis.set_xscale("log"); axis.set_xlabel("Resistivity (Ω m)")
                 set_length_axis(axis, "y", "Depth")
             else:
-                low, high = self._panel_limits(0, "FDEM–TDEM", model)
+                from matplotlib.colors import LogNorm
+
+                low, high = self._panel_limits(0, "FDEM–TDEM", model, log=True)
                 image = axis.imshow(model.T, aspect="auto", origin="upper",
                                     cmap=self._panel_colormap(0, "FDEM–TDEM", coloured),
-                                    vmin=low, vmax=high)
+                                    norm=LogNorm(low, high) if low is not None else None)
                 self._models_figure.colorbar(image, ax=axis, label="Resistivity (Ω m)")
                 axis.set_xlabel("Matched sounding"); axis.set_ylabel("Layer")
             axis.set_title("Shared FDEM–TDEM resistivity model")
@@ -1495,24 +1547,34 @@ class JointInversionModule(BaseModule):
         written: List[str] = []
 
         if result.methods == ("ERT", "SRT"):
-            mesh = result.meta.get("mesh")
-            if mesh is None:
+            if result.meta.get("mesh") is None:
                 raise ValueError("The ERT+SRT result did not carry its mesh.")
+            tabulated: List[Any] = []       # the meshes whose geometry is written
             for index, method in enumerate(result.methods):
                 values = np.asarray(result.models.get(method, []), dtype=float).ravel()
                 if values.size == 0:
                     # The sequential strategy constrains ERT with an SRT-derived
                     # interface and never forms an SRT cell model.
                     continue
+                mesh = self._model_mesh(result, method, values)
+                if mesh is None:
+                    raise ValueError(f"The {method} model has {values.size} values, but no "
+                                     "mesh of that size was kept to tabulate them on.")
                 name, unit = units[method]
-                # The mesh geometry is identical for both methods, so it is
-                # written once beside the first table rather than duplicated.
+                # A shared mesh has its geometry written once, beside the first
+                # table. A model on a mesh of its own (the SRT velocities of a
+                # sequential run) gets its geometry in a folder of its own, since
+                # the file names are the same.
+                shared = any(mesh is other for other in tabulated)
+                folder = out if shared or not tabulated else out / f"{method.lower()}_mesh"
                 paths = export_model_csv(
-                    out, mesh, values,
+                    folder, mesh, values,
                     value_name=name, units=unit,
                     coverage=result.coverage.get(method),
-                    geometry=not written,
+                    geometry=not shared,
                 )
+                if not shared:
+                    tabulated.append(mesh)
                 target = out / f"{method.lower()}_model_cells.csv"
                 Path(paths[0]).replace(target)
                 written.append(str(target))
@@ -1605,9 +1667,18 @@ class JointInversionModule(BaseModule):
         if action == "get_status":
             return self.agent_describe()["state"]
         if action == "select_pair":
-            self._method_a.setCurrentText(str(args.get("method_a", "")))
-            self._method_b.setCurrentText(str(args.get("method_b", "")))
-            return {"status": "ok", "methods": self._selected_methods()}
+            # Two different known methods (aliases such as "seismic" accepted);
+            # anything else is refused with the reason, and the page is left as it was.
+            try:
+                methods = normalize_joint_pair(str(args.get("method_a", "")),
+                                               str(args.get("method_b", "")))
+            except ValueError as exc:
+                return {"status": "failed", "error": str(exc), "methods": list(METHODS)}
+            self._method_a.setCurrentText(methods[0])
+            self._method_b.setCurrentText(methods[1])
+            capability = get_joint_capability(*methods)
+            return {"status": "ok", "methods": list(self._selected_methods()),
+                    "implemented": capability.implemented}
         if action == "set_strategy":
             index = self._strategy.findData(str(args.get("strategy", "")))
             if index < 0:

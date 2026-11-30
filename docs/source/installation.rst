@@ -73,8 +73,9 @@ Install the optional ADTLERT ERT backend
 ----------------------------------------
 
 ADTLERT provides a differentiable ERT engine for the existing
-``run_ert_manager_inversion`` pipeline: 2.5D on a profile mesh, 3D on a
-tetrahedral mesh passed as ``mesh_file`` (Gmsh, E4D or pyGIMLi). It requires Python 3.11 or newer and
+``run_ert_manager_inversion`` pipeline: 2.5D on a profile mesh, 3D on a 3-D
+survey's generated mesh (its prisms split into tetrahedra) or a tetrahedral
+mesh passed as ``mesh_file`` (Gmsh, E4D or pyGIMLi). It requires Python 3.11 or newer and
 is intentionally separate from the general ``geophysics`` extra because it
 also installs PyTorch.
 
@@ -101,7 +102,11 @@ and the cuDSS GPU forward solver. Linux remains the recommended, most
 thoroughly tested platform. When Torch, cuDSS or NVRTC is unavailable, the
 Python API can fall back to the original PyHydro ERT engine. Studio requires
 a passing GPU check before starting a GPU mode and offers manual selection of
-PyHydro CPU on failure. Remote electrodes (negative ABMN indices: pole-dipole,
+PyHydro CPU on failure. Once the check has passed, the Studio remembers it for
+that Python, those package versions and that NVIDIA driver, and next time
+starts runs at once without checking again; a GPU run that fails makes it
+check again the next time the engine is selected.
+Remote electrodes (negative ABMN indices: pole-dipole,
 pole-pole) run on ADTLERT on flat and topographic 2D profiles and 3D meshes.
 Measurements with either receiver polarity (positive or negative geometric
 factor) are used as recorded.
@@ -147,6 +152,46 @@ Install from Source
    pip install -e .
 
 The checkout also holds the examples, their data and the Streamlit apps.
+
+.. _conda-environment:
+
+Conda environment
+-----------------
+
+The repository's ``environment.yml`` makes a conda environment for the
+checkout:
+
+.. code-block:: bash
+
+   conda env create -f environment.yml
+   conda activate pyhydrogeophysx
+   pip install -e ".[geophysics]"
+
+conda provides Python 3.12; pip installs NumPy 2, SciPy, PyGIMLi and the rest.
+PyGIMLi's pip wheels (``pgcore``) carry its compiled libraries on Windows,
+Linux and macOS 26 on Apple silicon. On Windows, install PyGIMLi this way and
+not from the gimli conda channel, whose Windows build is older: ``pgcore``
+1.5.0, compiled for NumPy 1.26 and Python 3.11, beside a PyGIMLi 1.5.5 that
+asks pip for NumPy 2.1.3 or later. The next pip install that involves PyGIMLi,
+such as ``pip install "pyhydrogeophysx[adtlert]"``, then replaces NumPy, and
+PyGIMLi stops with "A module that was compiled using NumPy 1.x cannot be run in
+NumPy 2". NumPy from conda channels on Windows also threads with MKL, whose
+OpenMP runtime cannot share a process with Torch's (see
+`Conflicting OpenMP runtimes on Windows`_). An environment made from an earlier
+``environment.yml``, which took PyGIMLi from the gimli channel, is best
+replaced by a new one.
+
+Where pip has no ``pgcore`` wheel (macOS before 26, and Intel Macs with Python
+3.12), ``conda env create`` stops at ``pgcore``, after it has made the
+environment. The gimli channel builds PyGIMLi for those Macs; remove the
+unfinished environment and make it from there:
+
+.. code-block:: bash
+
+   conda env remove -n pyhydrogeophysx
+   conda create -n pyhydrogeophysx -c gimli -c conda-forge python=3.12 "pygimli>=1.6"
+   conda activate pyhydrogeophysx
+   pip install -e ".[geophysics]"
 
 Core Dependencies
 -----------------
@@ -224,15 +269,46 @@ and time-lapse availability separately. A GPU mode waits for its own successful
 check; switch to PyHydro for CPU operation or reselect ADTLERT to rerun checks.
 Neither GPU detection nor the Studio UI self-test proves time-lapse compatibility.
 
+.. _openmp-conflict:
+
 Conflicting OpenMP runtimes on Windows
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Dependencies may initialize both ``libomp.dll`` and ``libiomp5md.dll``. This is
-a software-runtime issue, not specific to Intel CPUs. Keep the diagnostic
-report and verify the CPU path separately if the GPU time-lapse check fails.
-Do not set ``KMP_DUPLICATE_LIB_OK``, remove DLLs, or disable line search to
-turn a failing installation check into a pass. A process-isolation or numerical
-compatibility patch requires its own review and validation.
+Torch's Windows wheels bring Intel's OpenMP runtime
+(``torch\lib\libiomp5md.dll``). MKL, the BLAS of NumPy, SciPy and SuiteSparse
+from conda channels on Windows (not of the pip wheels ``environment.yml``
+installs), threads with an OpenMP runtime of its own: LLVM's
+(``Library\bin\libomp.dll``) from conda-forge, Intel's from Anaconda's defaults
+channel. LLVM's and Torch's are two runtimes, and when both start in one
+process the second aborts it with ``OMP: Error #15`` and exit code 3. An
+ADTLERT run then stops at its first large matrix product, which small checks
+never reach; the other way round, Torch fails to import and ADTLERT looks
+unavailable. Two copies of Intel's runtime may be one, as Windows can give the
+second import the module already loaded under that name, or two. This is a
+software-runtime issue, not specific to Intel CPUs.
+
+PyHydroGeophysX avoids it. On Windows, with ADTLERT installed and MKL in the
+environment, importing the package sets ``MKL_THREADING_LAYER=TBB`` once it has
+checked that this MKL's TBB layer loads, so MKL stays multithreaded and starts
+no OpenMP runtime; a value you set yourself is kept. Where the TBB layer does
+not load, nothing is set and CPU work keeps MKL's threads. The Studio and every
+process it starts import PyHydroGeophysX first. MKL settles its threading when
+NumPy is imported, so a script that imports NumPy before PyHydroGeophysX is too
+late for it. Before ADTLERT loads Torch it checks for a second runtime: LLVM's
+is a conflict, and with Intel's a short separate process run in the same order
+tells whether the two abort. On a conflict ADTLERT falls back to the PyHydro
+engine with a message naming it and the setting that removes it. To set it for
+a conda environment::
+
+   conda env config vars set MKL_THREADING_LAYER=TBB
+
+then activate the environment again; use ``SEQUENTIAL`` where the message says
+this MKL has no TBB layer that loads (MKL then runs on one thread). The runtime
+check starts the CPU thread pools after loading Torch, so a remaining conflict
+fails the check rather than a run. Keep the diagnostic report and verify the CPU
+path separately if the GPU time-lapse check fails. Do not set
+``KMP_DUPLICATE_LIB_OK``, remove DLLs, or disable line search to turn a failing
+installation check into a pass.
 
 After all required checks pass, save ``python -m pip freeze`` and, when using
 Conda, ``conda env export``. Record the GPU/driver and package source commit as

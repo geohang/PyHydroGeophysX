@@ -70,17 +70,24 @@ def check_resistivity_model(model: Any, *, log: bool = False,
 class ERTForwardModeling:
     """Class for forward modeling of Electrical Resistivity Tomography (ERT) data."""
     
-    def __init__(self, mesh: pg.Mesh, data: Optional[pg.DataContainer] = None):
+    def __init__(self, mesh: pg.Mesh, data: Optional[pg.DataContainer] = None,
+                 sr: bool = True):
         """
         Initialize ERT forward modeling.
-        
+
         Args:
             mesh: PyGIMLI mesh for forward modeling
             data: ERT data container
+            sr: Singularity removal (PyGIMLi's default), more accurate near
+                the electrodes and a third more memory in 3D.
+
+        The model a response is computed for has one value per cell of
+        ``fwd_operator.paraDomain``: a region marked 1 beside others is
+        PyGIMLi's background and takes no value of its own.
         """
         self.mesh = mesh
         self.data = data
-        self.fwd_operator = ert.ERTModelling()
+        self.fwd_operator = ert.ERTModelling(sr=sr)
         
         if data is not None:
             self.fwd_operator.setData(data)

@@ -2122,6 +2122,15 @@ def load_sounding(
         raise ValueError(f"Expected >= 2 columns, got shape {table.shape}.")
     # Copies: the parsed table is shared by every read of this file.
     x = table[:, 0].copy()
+    if not (np.all(np.isfinite(x)) and np.all(x > 0)):
+        # A table of another kind read by position: a GEM-2 survey's line
+        # column came in as 24 212 frequencies of 0 Hz, and "loaded".
+        what = "frequencies (Hz)" if method == "FDEM" else "gate times (s)"
+        raise ValueError(
+            f"{Path(path).name}: the first column should hold the {what}, all above 0, "
+            f"but it runs {np.nanmin(x):g} to {np.nanmax(x):g}. This reader takes a "
+            f"table of {what.split(' ')[0]} and one column per sounding; this file "
+            "looks like another kind of table.")
     n_resp = table.shape[1] - 1
     if method == "FDEM":
         n_soundings = max(1, (n_resp + 1) // 2)
@@ -2377,6 +2386,10 @@ def example_catalog() -> Dict[str, Dict[str, Any]]:
             "method": "TDEM",
             "path": east_river / "eastriver_vtem_line22030.csv",
             "geometry_path": east_river / "eastriver_vtem_line22030_geometry.csv",
+            # Airborne, so the generic preset: the ground preset's 1e4 ohm-m
+            # ceiling and depth-of-investigation threshold are tuned for a
+            # walking survey and pin the deep layers here.
+            "preset": "generic",
             "params": {
                 "source_radius": 13.0, "height": 82.0, "orientation": "z",
                 "waveform": "step_off", "n_layers": 13, "min_thickness": 8.0,
@@ -2391,8 +2404,13 @@ def example_catalog() -> Dict[str, Dict[str, Any]]:
             "method": "TDEM",
             "path": root / "skytem_bhmar_tdem.csv",
             "geometry_path": root / "skytem_bhmar_geometry.csv",
-            "params": {"auto_scale": True, "ref_resistivity": 0.0, "max_soundings": 5},
-            "note": "Relative airborne TDEM preview; system calibration is not supplied.",
+            "preset": "generic",
+            # 20 %: the amplitude is only estimated from the decay shape, and at
+            # the default 5 % the fit stops near chi-squared 30.
+            "params": {"auto_scale": True, "ref_resistivity": 0.0, "max_soundings": 5,
+                       "rel_error": 0.2},
+            "note": ("Relative airborne TDEM preview; system calibration is not "
+                     "supplied, so the data carry a 20 % error."),
         },
         "synthetic_fdem": {
             "label": "Synthetic FDEM (1D)",
@@ -2409,6 +2427,11 @@ def example_catalog() -> Dict[str, Dict[str, Any]]:
             "label": "Synthetic LM+HM line (LCI)",
             "method": "TDEM",
             "path": root / "synthetic_tem_lci",
+            # Clean data with one uniform 3 % error: the ground preset's robust
+            # errors, background prior and 1e4 ohm-m ceiling answer problems it
+            # does not have, and recover the truth less well (log10 RMSE 0.17
+            # against 0.12, see the example's README).
+            "preset": "generic",
             "params": {
                 "tem_moment": "LM+HM", "data_scale": 1.0,
                 "auto_scale": False, "ref_resistivity": 0.0,

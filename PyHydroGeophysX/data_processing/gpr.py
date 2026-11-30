@@ -200,6 +200,24 @@ def permittivity_from_velocity(velocity: Any) -> Any:
     return float(out) if out.ndim == 0 else out
 
 
+def header_permittivity(profile: GPRProfile) -> Optional[float]:
+    """The ground permittivity a file's header holds (a GSSI DZT's), or None.
+
+    It is the value set on the instrument when recording, not a measurement
+    of the ground. A value of 1 (air) or less, or above 81 (water), is taken
+    as none set, and so is a simulated line's map of permittivity, which is
+    not a header value.
+    """
+    value = profile.metadata.get("permittivity")
+    if value is None or np.ndim(value) != 0:
+        return None
+    try:
+        eps = float(value)
+    except (TypeError, ValueError):
+        return None
+    return eps if np.isfinite(eps) and 1.0 < eps <= 81.0 else None
+
+
 def time_to_depth(time_ns: Any, velocity: float) -> Any:
     """Depth of a reflector at two-way time ``time_ns``, m: ``v t / 2``.
 
@@ -386,8 +404,22 @@ def remove_background(profile: GPRProfile, window_traces: int = 0) -> GPRProfile
     return profile.with_data(profile.data - mean, f"Background: {how}")
 
 
+def default_agc_window(profile: GPRProfile) -> float:
+    """An automatic-gain window of three antenna periods, ns, but never under 25 ns.
+
+    A window near one period (25 ns on a 50 MHz line) follows the noise
+    sample by sample and leaves a 50 MHz line looking like static; three
+    periods (60 ns there) keep the layering and lift it. 25 ns stays the
+    floor: it reads well from a 400 MHz antenna on up, where three periods
+    would be under 8 ns. 25 ns also when the frequency is unknown.
+    """
+    if np.isfinite(profile.frequency_mhz) and profile.frequency_mhz > 0:
+        return float(max(25.0, 3000.0 / profile.frequency_mhz))
+    return 25.0
+
+
 def gain(profile: GPRProfile, kind: str = "agc", *, power: float = 1.0,
-         window_ns: float = 25.0) -> GPRProfile:
+         window_ns: Optional[float] = None) -> GPRProfile:
     """Lift the late, weak part of the traces, for display.
 
     ``kind``:
@@ -398,6 +430,8 @@ def gain(profile: GPRProfile, kind: str = "agc", *, power: float = 1.0,
         Automatic gain control: divide each sample by the RMS amplitude in a
         ``window_ns`` window around it, so every part of the trace is shown at
         a similar strength. Amplitudes are no longer comparable afterwards.
+        Without ``window_ns`` it is :func:`default_agc_window`, set by the
+        antenna.
     """
     kind = str(kind or "").lower()
     if kind in ("tpow", "power", "time"):
@@ -406,12 +440,13 @@ def gain(profile: GPRProfile, kind: str = "agc", *, power: float = 1.0,
         data = profile.data * curve[:, None]
         return profile.with_data(data, f"Gain: amplitude x t^{float(power):g}")
     if kind == "agc":
-        width = max(3, int(round(float(window_ns) / profile.dt_ns)))
+        window = float(window_ns) if window_ns else default_agc_window(profile)
+        width = max(3, int(round(window / profile.dt_ns)))
         energy = _running_mean(profile.data ** 2, width, axis=0)
         rms = np.sqrt(np.clip(energy, 0.0, None))
         floor = 1e-6 * max(float(np.max(rms)), 1e-30)
         data = profile.data / np.maximum(rms, floor)
-        return profile.with_data(data, f"Gain: automatic gain control over {float(window_ns):g} ns")
+        return profile.with_data(data, f"Gain: automatic gain control over {window:g} ns")
     raise ValueError(f"Unknown gain {kind!r}; use 'tpow' or 'agc'.")
 
 
@@ -1116,7 +1151,8 @@ def load_profile(path: PathLike) -> GPRProfile:
 __all__ = [
     "C0", "FILE_FILTER", "GPRProfile", "GPR_ONLY_SUFFIXES", "STEP_ORDER", "bandpass",
     "crim_permittivity",
-    "crop_time", "depth_to_time", "dewow", "elevation_section", "example_profile", "gain",
+    "crop_time", "default_agc_window", "depth_to_time", "dewow", "elevation_section",
+    "example_profile", "gain", "header_permittivity",
     "hyperbola_time", "load_profile", "migrate", "permittivity_from_velocity",
     "pick_time_zero", "process", "read_dt1", "read_dzt", "read_gpr", "read_mala",
     "read_segy_gpr", "remove_background", "ricker", "save_profile", "set_time_zero",

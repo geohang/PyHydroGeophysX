@@ -38,6 +38,8 @@ def read_transfer_function(path: Any, *, sign_convention: str = "auto",
     XML and Z-files state both.
     """
     source = Path(path)
+    if not source.exists():
+        raise FileNotFoundError(f"{source} does not exist")
     if is_edi_file(source):
         return read_edi(source, sign_convention=sign_convention)
     if is_emtf_xml_file(source):

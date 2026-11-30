@@ -53,6 +53,28 @@ _LINE_COLOR = "#d62728"
 _START_COLOR = "#007aff"
 
 
+def doi_basis(threshold: float, by_rule: int, total: int) -> str:
+    """What a quoted depth of investigation rests on, for its label.
+
+    ``by_rule`` of the ``total`` soundings came with no sensitivity, so their
+    depth is the diffusion-depth rule's rather than the threshold's.
+    """
+    if by_rule <= 0:
+        return f"S ≥ {float(threshold):g}"
+    if by_rule >= total:
+        return "diffusion depth"
+    return f"S ≥ {float(threshold):g}; diffusion depth at {by_rule} soundings"
+
+
+def doi_rule_count(result: Dict[str, Any]) -> int:
+    """Soundings of ``result`` with a reported depth but no sensitivity behind it."""
+    doi = np.asarray(result.get("doi", []), dtype=float).ravel()
+    sensitivity = np.asarray(result.get("sensitivity", []), dtype=float)
+    if sensitivity.ndim != 2 or sensitivity.shape[0] != doi.size:
+        return int(np.isfinite(doi).sum())
+    return int((np.isfinite(doi) & ~np.isfinite(sensitivity).any(axis=1)).sum())
+
+
 class EMOverviewView(QWidget):
     """Plan map plus resistivity section for one line-inversion result.
 
@@ -220,6 +242,7 @@ class EMOverviewView(QWidget):
         self._x: Optional[np.ndarray] = None
         self._y: Optional[np.ndarray] = None
         self._sensitivity: Optional[np.ndarray] = None
+        self._doi_reported: Optional[np.ndarray] = None
         self._transform = None      # projected metres -> Web Mercator, or None
         self._tiles: Optional[Dict[str, Any]] = None
         self._map_ax = None
@@ -258,8 +281,13 @@ class EMOverviewView(QWidget):
         n_pos = self._res.shape[0]
         sensitivity = np.asarray(result.get("sensitivity", []), dtype=float)
         self._sensitivity = (sensitivity if sensitivity.shape == self._res.shape
-                             else None)
-        self._below_doi.setEnabled(self._sensitivity is not None)
+                             and np.isfinite(sensitivity).any() else None)
+        # The depth the inversion reported per sounding: for one that came with
+        # no sensitivity, the diffusion-depth rule's.
+        reported = np.asarray(result.get("doi", []), dtype=float).ravel()
+        self._doi_reported = reported if reported.size == n_pos else None
+        self._below_doi.setEnabled(self._sensitivity is not None or (
+            self._doi_reported is not None and bool(np.isfinite(self._doi_reported).any())))
         self._doi_threshold.setEnabled(self._sensitivity is not None)
         elevation = np.asarray(result.get("surface_elevation", []), dtype=float).ravel()
         has_relief = (elevation.size >= n_pos and np.isfinite(elevation[:n_pos]).all()
@@ -549,7 +577,12 @@ class EMOverviewView(QWidget):
         norm = LogNorm(vmin, vmax) if log_scale else Normalize(vmin, vmax)
 
         self._fig.clear()
-        left, right, top, bottom = 0.075, 0.865, 0.945, 0.115
+        # Margins in inches, not fractions: the figure follows the canvas, and in
+        # a narrow pane a fixed fraction left the axis label and the colour bar's
+        # label outside the figure. These are the old fractions at 11 x 7.4 in.
+        fig_w, fig_h = self._fig.get_size_inches()
+        left, right = 0.83 / fig_w, 1.0 - 1.49 / fig_w
+        top, bottom = 1.0 - 0.41 / fig_h, 0.85 / fig_h
         self._map_ax = None
         attribution = ""
         if has_map:
@@ -619,7 +652,7 @@ class EMOverviewView(QWidget):
         self._hatch_unconstrained(ax, selected, edges, surface)
 
         box = ax.get_position()
-        cax = self._fig.add_axes([0.895, box.y0, 0.018, box.height])
+        cax = self._fig.add_axes([right + 0.33 / fig_w, box.y0, 0.2 / fig_w, box.height])
         bar = self._fig.colorbar(mesh, cax=cax, extend="both", ax=ax)
         bar.set_label(result.get("label", "resistivity (Ω·m)"))
         if log_scale:
@@ -640,7 +673,8 @@ class EMOverviewView(QWidget):
         get the whole figure, and the few numbers that are nowhere else in the
         drawing stay with it when it is saved.
         """
-        self._fig.text(right + 0.06, 0.015, " · ".join(self._facts(selected, chi2)),
+        edge = right + 0.66 / self._fig.get_size_inches()[0]   # 0.66 in past the section
+        self._fig.text(edge, 0.015, " · ".join(self._facts(selected, chi2)),
                        fontsize=7.5, color="#666666", ha="right", va="bottom")
         if self._map_ax is not None:
             handles, labels = self._map_ax.get_legend_handles_labels()
@@ -654,7 +688,7 @@ class EMOverviewView(QWidget):
             # Across from the map rather than on it: the map box is only as wide
             # as the survey, and a tile provider's credit line is routinely
             # wider than that, so on the map it would run off the edge.
-            self._fig.text(right + 0.06, 0.985, attribution, fontsize=6.5,
+            self._fig.text(edge, 0.985, attribution, fontsize=6.5,
                            color="#999999", ha="right", va="top")
 
     def _draw_basemap(self, ax, x0: float, y0: float) -> str:
@@ -728,24 +762,48 @@ class EMOverviewView(QWidget):
 
         The inversion hands back the whole model plus the cumulated sensitivity
         behind it, so the cut is applied here and can be moved without solving
-        again. Falls back to whatever the inversion already blanked when no
-        sensitivity came with the result.
+        again. A sounding that came with no sensitivity is cut below the depth
+        the inversion reported for it instead.
         """
-        if self._sensitivity is None or self._below_doi_mode() == "show":
+        doi = self._doi_depths()
+        if doi is None or self._below_doi_mode() == "show":
             return self._res
         masked = self._res.copy()
-        masked[self._sensitivity < float(self._doi_threshold.value())] = np.nan
+        if self._sensitivity is not None:
+            masked[self._sensitivity < float(self._doi_threshold.value())] = np.nan
+        edges = np.asarray(self._result["depth_edges"], dtype=float).ravel()
+        centre = 0.5 * (edges[:-1] + edges[1:])
+        if centre.size == masked.shape[1]:
+            for index in np.flatnonzero(self._rule_rows()):
+                masked[index, centre > doi[index]] = np.nan
         return masked
 
+    def _rule_rows(self) -> np.ndarray:
+        """Soundings with no sensitivity, whose depth is the diffusion-depth rule's."""
+        if self._sensitivity is None:
+            return np.ones(self._res.shape[0], dtype=bool)
+        return ~np.isfinite(self._sensitivity).any(axis=1)
+
     def _doi_depths(self) -> Optional[np.ndarray]:
-        """Per-sounding depth of investigation at the threshold now selected."""
-        if self._sensitivity is None or self._result is None:
+        """Per-sounding depth of investigation at the threshold now selected.
+
+        Read from the cumulated sensitivity where the sounding has one; a
+        sounding without it keeps the depth the inversion reported, and 0 means
+        no depth at all.
+        """
+        if self._result is None or (self._sensitivity is None and self._doi_reported is None):
             return None
         edges = np.asarray(self._result["depth_edges"], dtype=float).ravel()
         threshold = float(self._doi_threshold.value())
-        depths = np.zeros(self._sensitivity.shape[0], dtype=float)
-        for index, row in enumerate(self._sensitivity):
-            resolved = np.flatnonzero(row >= threshold)
+        rule = self._rule_rows()
+        depths = np.zeros(self._res.shape[0], dtype=float)
+        for index in range(depths.size):
+            if rule[index]:
+                reported = (self._doi_reported[index] if self._doi_reported is not None
+                            else np.nan)
+                depths[index] = float(reported) if np.isfinite(reported) else 0.0
+                continue
+            resolved = np.flatnonzero(self._sensitivity[index] >= threshold)
             depths[index] = (float(edges[min(resolved[-1] + 1, edges.size - 1)])
                              if resolved.size else 0.0)
         return depths
@@ -1060,8 +1118,10 @@ class EMOverviewView(QWidget):
             here = doi[:selected.size][selected]
             resolved = here[here > 0]
             if resolved.size:
+                by_rule = int((self._rule_rows()[:selected.size][selected] & (here > 0)).sum())
                 rows.append(f"DOI {to_display_length(float(np.median(resolved))):.0f} "
-                            f"{length_units.current()} (S ≥ {self._doi_threshold.value():g})")
+                            f"{length_units.current()} "
+                            f"({doi_basis(self._doi_threshold.value(), by_rule, resolved.size)})")
             blank = int((here <= 0).sum())
             if blank:
                 rows.append(f"⚠ {blank} column(s) unresolved at S ≥ "

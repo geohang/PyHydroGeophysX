@@ -61,11 +61,15 @@ from __future__ import annotations
 
 import datetime as _dt
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+# Moved to table_io with the other table readers; still importable from here.
+from PyHydroGeophysX.data_processing.table_io import read_table
 
 __all__ = [
     "Well",
@@ -121,6 +125,10 @@ _ALIASES = {
                        "watertableelevation", "hydraulichead"),
     "reference": ("reference", "referencepoint", "measuringpoint", "mp"),
     "reference_height": ("referenceheight", "stickup", "mpheight", "measuringpointheight"),
+    # Point products and survey placements on the Project Map.
+    "x": ("x", "easting", "east", "lon", "long", "longitude"),
+    "y": ("y", "northing", "north", "lat", "latitude"),
+    "value": ("value", "values"),
 }
 
 #: Fill colours handed out to lithology units in the order they are first met.
@@ -306,18 +314,6 @@ def default_legend(units: Iterable[str],
 # Reading
 # ---------------------------------------------------------------------------
 
-def read_table(source: Any, sheet: Any = 0):
-    """A pandas DataFrame from a CSV/TXT (delimiter sniffed) or XLSX/XLS path, or a DataFrame."""
-    import pandas as pd
-
-    if isinstance(source, pd.DataFrame):
-        return source.copy()
-    path = Path(source)
-    if path.suffix.lower() in (".xlsx", ".xlsm", ".xls"):
-        return pd.read_excel(path, sheet_name=sheet)
-    return pd.read_csv(path, sep=None, engine="python", comment="#", skipinitialspace=True)
-
-
 def _columns(frame, required: Sequence[str], optional: Sequence[str], what: str) -> Dict[str, str]:
     """``canonical -> actual`` column names, raising with the template when one is missing."""
     lookup = {_norm(c): c for c in frame.columns}
@@ -329,10 +325,10 @@ def _columns(frame, required: Sequence[str], optional: Sequence[str], what: str)
                 break
     missing = [k for k in required if k not in found]
     if missing:
+        also = f" (and optionally {', '.join(optional)})" if optional else ""
         raise ValueError(
             f"The {what} table has no {', '.join(missing)} column. Expected columns: "
-            f"{', '.join(required)} (and optionally {', '.join(optional)}); found "
-            f"{', '.join(map(str, frame.columns))}.")
+            f"{', '.join(required)}{also}; found {', '.join(map(str, frame.columns))}.")
     return found
 
 
@@ -365,16 +361,38 @@ def _well_key(value: Any) -> str:
     return text
 
 
-def read_wells(source: Any, *, default_crs: str = "") -> List[Well]:
-    """Wells from a table (see the module's column template)."""
+def _unreadable(value: Any) -> str:
+    """The text of a filled cell that is not a number; "" for an empty cell or a number."""
+    text = _text(value)
+    return "" if not text or np.isfinite(_number(value)) else text
+
+
+def read_wells(source: Any, *, default_crs: str = "",
+               problems: Optional[List[str]] = None) -> List[Well]:
+    """Wells from a table (see the module's column template).
+
+    A coordinate that is empty or not a number leaves that well without a
+    position (NaN); with ``problems`` (a list) each such cell is added to it as a
+    sentence naming the data row, the well and the cell.
+    """
     frame = read_table(source)
     cols = _columns(frame, ("well_id", "easting", "northing"),
                     ("ground_elevation", "crs", "datum_offset", "source"), "wells")
     wells: List[Well] = []
-    for _, row in frame.iterrows():
+    for number, (_, row) in enumerate(frame.iterrows(), start=1):
         well_id = _well_key(row[cols["well_id"]])
         if not well_id:
             continue
+        if problems is not None:
+            for key in ("easting", "northing", "ground_elevation", "datum_offset"):
+                if key not in cols:
+                    continue
+                cell = row[cols[key]]
+                if _unreadable(cell):
+                    problems.append(f"data row {number} (well {well_id}): {key} "
+                                    f"\"{_unreadable(cell)}\" is not a number")
+                elif key in ("easting", "northing") and not _text(cell):
+                    problems.append(f"data row {number} (well {well_id}): {key} is empty")
         crs = _text(row[cols["crs"]]) if "crs" in cols else ""
         if crs and crs.isdigit():
             crs = f"EPSG:{crs}"
@@ -388,20 +406,44 @@ def read_wells(source: Any, *, default_crs: str = "") -> List[Well]:
     return wells
 
 
-def read_lithology(source: Any, *, length_unit: str = "m") -> List[LithologyInterval]:
-    """Lithology intervals from a table; depths converted to metres below ground."""
+#: The deepest borehole there is (Kola, 12.3 km), rounded down: a log deeper than
+#: this is in the wrong unit or the wrong column.
+MAX_DEPTH = 12000.0
+
+
+def read_lithology(source: Any, *, length_unit: str = "m",
+                   problems: Optional[List[str]] = None) -> List[LithologyInterval]:
+    """Lithology intervals from a table; depths converted to metres below ground.
+
+    A row whose top or bottom is not a number is left out (and, with
+    ``problems``, a list, named in it). An impossible interval - above the
+    ground, or deeper than :data:`MAX_DEPTH` - raises a ValueError naming the
+    data row, rather than being drawn.
+    """
     frame = read_table(source)
     cols = _columns(frame, ("well_id", "top", "bottom", "unit"), ("description", "length_unit"),
                     "lithology")
     out: List[LithologyInterval] = []
-    for _, row in frame.iterrows():
+    for number, (_, row) in enumerate(frame.iterrows(), start=1):
         well_id = _well_key(row[cols["well_id"]])
         if not well_id:
             continue
         factor = _unit_factor(row[cols["length_unit"]] if "length_unit" in cols else None, length_unit)
         top, bottom = _number(row[cols["top"]]) * factor, _number(row[cols["bottom"]]) * factor
         if not (np.isfinite(top) and np.isfinite(bottom)):
+            if problems is not None:
+                bad = [f"{key} \"{_unreadable(row[cols[key]]) or 'empty'}\""
+                       for key in ("top", "bottom") if not np.isfinite(_number(row[cols[key]]))]
+                problems.append(f"data row {number} (well {well_id}): {' and '.join(bad)} "
+                                "is not a number; the interval is left out")
             continue
+        where = f"Lithology data row {number} (well {well_id}, {top / factor:g} to {bottom / factor:g})"
+        if min(top, bottom) < 0.0:
+            raise ValueError(f"{where}: a depth is negative, above the ground. Depths run down "
+                             "from 0 at the surface.")
+        if max(top, bottom) > MAX_DEPTH:
+            raise ValueError(f"{where}: {max(top, bottom):g} m is deeper than any borehole "
+                             f"({MAX_DEPTH:g} m). Check the length unit and the columns.")
         if bottom < top:
             top, bottom = bottom, top
         out.append(LithologyInterval(well_id, float(top), float(bottom),
@@ -915,17 +957,30 @@ def nearby_groups(xy: Any, fraction: float = 0.02) -> List[List[int]]:
     return groups
 
 
+def _geographic(wells: Sequence[Well]) -> bool:
+    """Whether every well's coordinates are longitude and latitude in degrees.
+
+    By the wells' own CRS (EPSG:4326 and the other geographic systems pyproj
+    knows); never inferred from the numbers.
+    """
+    from PyHydroGeophysX.visualization.axis_units import is_geographic_crs
+
+    systems = {w.crs.strip() for w in wells}
+    return bool(systems) and all(is_geographic_crs(system) for system in systems)
+
+
 def draw_well_map(ax: Any, data: BoreholeData, *, selected: Sequence[str] = (),
                   length_unit: Optional[str] = None, color: str = "#007aff",
                   ink: str = "#1d1d1f") -> List[str]:
     """The wells in plan view, labelled; ``selected`` ones filled, the rest hollow.
 
     Coordinates are drawn as the wells give them (easting and northing, metres),
-    ticked in ``length_unit``. Wells closer together than 2 % of the map's
+    ticked in ``length_unit``; wells in a geographic CRS are drawn in degrees,
+    labelled longitude and latitude. Wells closer together than 2 % of the map's
     extent - a nest of monitoring wells beside a CMT - share one label listing
     them, rather than printing over each other. Returns the wells drawn.
     """
-    from PyHydroGeophysX.visualization.axis_units import set_length_axis
+    from PyHydroGeophysX.visualization.axis_units import geographic_aspect, set_length_axis
 
     wells = [w for w in data.wells.values() if np.isfinite(w.easting) and np.isfinite(w.northing)]
     chosen = set(selected)
@@ -944,12 +999,59 @@ def draw_well_map(ax: Any, data: BoreholeData, *, selected: Sequence[str] = (),
         ax.annotate("\n".join(names), (at[0], at[1]), xytext=(6, 2), textcoords="offset points",
                     fontsize=8, color=ink, va="top",
                     fontweight="bold" if any(n in chosen for n in names) else "normal")
-    ax.set_aspect("equal", adjustable="datalim")
-    set_length_axis(ax, "x", "Easting", unit=length_unit)
-    set_length_axis(ax, "y", "Northing", unit=length_unit)
+    # Before the length axes: ticklabel_format refuses any formatter but
+    # matplotlib's own, so in feet it raised and the map never drew.
     ax.ticklabel_format(useOffset=False, style="plain")
+    if _geographic(wells):
+        # Degrees are not a length: no unit conversion, and a degree of longitude
+        # drawn as short as it is on the ground.
+        ax.set_aspect(geographic_aspect(xy[:, 1]), adjustable="datalim")
+        ax.set_xlabel("Longitude (°)")
+        ax.set_ylabel("Latitude (°)")
+    else:
+        ax.set_aspect("equal", adjustable="datalim")
+        set_length_axis(ax, "x", "Easting", unit=length_unit)
+        set_length_axis(ax, "y", "Northing", unit=length_unit)
     ax.grid(True, alpha=0.3)
     return [w.well_id for w in wells]
+
+
+def _fit_title(text: str, width_in: float, fontsize: float) -> Tuple[str, float]:
+    """``text`` wrapped (and, for a long word, shrunk) to fit a track ``width_in`` inches wide.
+
+    Returns the wrapped text and the font size. A character is taken as 0.6 em
+    wide, so this errs towards more lines rather than titles running into the
+    next track's.
+    """
+    import textwrap
+
+    chars = max(3, int(width_in * 72.0 / (0.6 * fontsize)))
+    longest = max((len(word) for word in str(text).split()), default=1)
+    if longest > chars:
+        fontsize = max(5.5, fontsize * chars / longest)
+        chars = max(3, int(width_in * 72.0 / (0.6 * fontsize)))
+    return "\n".join(textwrap.wrap(str(text), chars, break_long_words=True)) or str(text), fontsize
+
+
+def _legend_below(fig: Any, handles: Sequence[Any], *, fontsize: float = 8.0) -> float:
+    """A legend along the bottom of ``fig`` in as many rows as its width needs.
+
+    Entries are laid out by the figure's width now (in one row the legend ran
+    off the edge and cut the last entries). Returns the height it takes, in
+    inches, for the caller to leave room.
+    """
+    width = float(fig.get_figwidth())
+    labels = [str(handle.get_label()) for handle in handles]
+    # A swatch and its gap, then the text at about 0.6 em a character.
+    entry = [0.55 + len(label) * 0.6 * fontsize / 72.0 for label in labels]
+    for columns in range(len(handles), 0, -1):
+        # Entries fill a column at a time, each column as wide as its longest.
+        rows = -(-len(handles) // columns)
+        if sum(max(entry[start:start + rows]) for start in range(0, len(entry), rows)) <= width - 0.3:
+            break
+    fig.legend(handles=list(handles), loc="lower center", ncol=columns, fontsize=fontsize,
+               frameon=False, borderaxespad=0.15)
+    return rows * fontsize * 1.9 / 72.0 + 0.2
 
 
 def draw_well_logs(fig: Any, data: BoreholeData, well_ids: Sequence[str], *,
@@ -960,8 +1062,11 @@ def draw_well_logs(fig: Any, data: BoreholeData, well_ids: Sequence[str], *,
 
     All tracks share one depth axis, positive down, ticked in ``length_unit``.
     The water level is drawn on the lithology column as :func:`column_water`
-    gives it (the reading nearest ``when``, or the range of all readings).
-    Returns the axes.
+    gives it: with ``when``, the reading nearest it and within ``tolerance_days``
+    of it, dated beside its marker (a well with readings but none that near says
+    so); without, the range of all readings. Titles wrap to their track and the
+    legend to the figure's width; the margins are set here to leave room for
+    both. Returns the axes.
     """
     from matplotlib.patches import Patch, Rectangle
 
@@ -971,11 +1076,19 @@ def draw_well_logs(fig: Any, data: BoreholeData, well_ids: Sequence[str], *,
     wells = [w for w in well_ids if w in data.wells or data.intervals(w) or data.well_logs(w)]
     if not wells:
         return []
+
+    # Once per well: each reads through every water level in the file.
+    water_shown: Dict[str, Optional[Dict[str, Any]]] = {
+        well: column_water(data, data.wells.get(well, Well(well, np.nan, np.nan)),
+                           ground=data.wells[well].section_elevation if well in data.wells
+                           else float("nan"), when=when, tolerance_days=tolerance_days)
+        for well in wells}
+
     ratios: List[float] = []
     tracks: List[Tuple[str, Optional[GeophysicalLog]]] = []
     for well in wells:
         tracks.append((well, None))
-        ratios.append(0.6)
+        ratios.append(0.9)
         for log in data.well_logs(well):
             tracks.append((well, log))
             ratios.append(1.0)
@@ -983,53 +1096,82 @@ def draw_well_logs(fig: Any, data: BoreholeData, well_ids: Sequence[str], *,
                   + [float(np.nanmax(log.depth)) for w in wells for log in data.well_logs(w)]
                   + [r[1] for w in wells if (r := data.water_range(w)) is not None] + [1.0])
     bottom = float(max_depth) if max_depth else deepest * 1.05
+    # The legend is known before the axes are, so the margins can be set for it.
+    units_used = list(dict.fromkeys(i.unit for w in wells for i in data.intervals(w)))
+    handles = [Patch(facecolor=data.legend.get(u, ("#d9d9d9", u))[0], edgecolor=edge_color,
+                     label=data.legend.get(u, ("#d9d9d9", u))[1]) for u in units_used]
+    dated = when is not None
+    if any(shown is not None for shown in water_shown.values()):
+        handles.append(Patch(facecolor=water_color, alpha=1.0 if dated else 0.35,
+                             label="water level (date beside it)" if dated
+                             else "water-level range"))
+    width, height = float(fig.get_figwidth()), float(fig.get_figheight())
+    legend_in = _legend_below(fig, handles) if handles else 0.0
+    # Wells with readings but none near the date: said once under the tracks.
+    note = ""
+    if dated:
+        import textwrap
+
+        missing = [w for w in wells if water_shown[w] is None and data.levels(w)]
+        if missing:
+            near = (f"within {tolerance_days:g} days of " if tolerance_days is not None
+                    else "near ") + when.strftime("%Y-%m-%d")
+            note = textwrap.fill(f"No water reading {near} for {', '.join(missing)}.",
+                                 max(20, int((width - 0.4) * 72.0 / (0.6 * 7.0))))
+            fig.text(0.5, (legend_in + 0.05) / height, note, ha="center", va="bottom",
+                     fontsize=7, color="#6e6e73")
+    legend_in += (note.count("\n") + 1) * 7.0 * 1.4 / 72.0 + 0.1 if note else 0.0
+    left_in, right_in = 0.8, 0.15
+    track_in = [(width - left_in - right_in) * r / sum(ratios) * 0.92 for r in ratios]
+    titles = [_fit_title(well if log is None else log.label, room, 9.0 if log is None else 8.0)
+              for (well, log), room in zip(tracks, track_in)]
+    lines = max(text.count("\n") + 1 for text, _size in titles)
+    top_in = 0.22 + lines * 9.0 * 1.25 / 72.0
+    fig.subplots_adjust(left=left_in / width, right=1.0 - right_in / width, wspace=0.08,
+                        top=1.0 - top_in / height, bottom=(0.45 + legend_in) / height)
     axes = fig.subplots(1, len(tracks), sharey=True, gridspec_kw={"width_ratios": ratios,
                                                                     "wspace": 0.08})
     axes = np.atleast_1d(axes)
-    units_used: List[str] = []
-    for k, (ax, (well, log)) in enumerate(zip(axes, tracks)):
+    for k, (ax, (well, log), (title, size)) in enumerate(zip(axes, tracks, titles)):
         if log is None:
             for interval in data.intervals(well):
                 colour = data.legend.get(interval.unit, ("#d9d9d9", interval.unit))[0]
                 ax.add_patch(Rectangle((0.0, interval.top), 1.0, interval.bottom - interval.top,
                                        facecolor=colour, edgecolor=edge_color, linewidth=0.6))
-                if interval.unit not in units_used:
-                    units_used.append(interval.unit)
-            shown = column_water(data, data.wells.get(well, Well(well, np.nan, np.nan)),
-                                 ground=data.wells[well].section_elevation if well in data.wells
-                                 else float("nan"), when=when, tolerance_days=tolerance_days)
+            shown = water_shown[well]
             if shown is not None and shown["kind"] == "date":
                 ax.plot([0.5], [shown["depth"]], marker="v", markersize=10, color=water_color,
                         markeredgecolor=edge_color, linestyle="none", zorder=4)
                 ax.axhline(shown["depth"], color=water_color, lw=1.2, zorder=3)
+                # The reading's own date: it can be days from the one asked for.
+                ax.annotate(shown["text"].replace("WT ", ""), (0.5, shown["depth"]),
+                            xytext=(0, 8), textcoords="offset points", ha="center",
+                            va="bottom", fontsize=6.5, color=edge_color, zorder=5)
             elif shown is not None:
                 ax.axhspan(shown["shallow"], shown["deep"], color=water_color, alpha=0.35,
                            lw=0, zorder=3)
                 for depth in (shown["shallow"], shown["deep"]):
                     ax.axhline(depth, color=water_color, lw=1.2, zorder=3)
+            elif dated and data.levels(well):
+                # Readings, but none near the date: marked here, said in full below.
+                ax.text(0.5, 0.97 * bottom, "no\nreading", ha="center", va="bottom",
+                        fontsize=6.5, color="#6e6e73", zorder=5,
+                        bbox=dict(facecolor="white", alpha=0.85, linewidth=0, pad=1.0))
             ax.set_xlim(0.0, 1.0)
             ax.set_xticks([])
-            ax.set_title(well, fontsize=9, fontweight="bold")
+            ax.set_title(title, fontsize=size, fontweight="bold")
             if not data.intervals(well):
                 ax.text(0.5, 0.02 * bottom, "no log", ha="center", va="top", fontsize=7,
                         color="#8e8e93")
         else:
             ax.plot(log.values, log.depth, color=edge_color, lw=1.0)
-            ax.set_title(log.label, fontsize=8)
+            ax.set_title(title, fontsize=size)
             ax.grid(True, alpha=0.3)
             ax.tick_params(axis="x", labelsize=7)
         if k:
             ax.tick_params(axis="y", left=False)
     axes[0].set_ylim(bottom, 0.0)
     set_length_axis(axes[0], "y", "Depth below ground", unit=length_unit)
-    handles = [Patch(facecolor=data.legend.get(u, ("#d9d9d9", u))[0], edgecolor=edge_color,
-                     label=data.legend.get(u, ("#d9d9d9", u))[1]) for u in units_used]
-    if any(data.levels(w) for w in wells):
-        handles.append(Patch(facecolor=water_color, alpha=0.35 if when is None else 1.0,
-                             label="water level" if when is not None else "water-level range"))
-    if handles:
-        fig.legend(handles=handles, loc="lower center", ncol=min(6, len(handles)), fontsize=8,
-                   frameon=False)
     return list(axes)
 
 

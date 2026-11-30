@@ -61,6 +61,7 @@ from PyHydroGeophysX.qt_apps.qt_utils import (
     make_double_spinbox,
     merged_row,
     select_directory,
+    set_in_range,
     set_rows_enabled,
 )
 from PyHydroGeophysX.qt_apps.widgets import length_units
@@ -83,6 +84,10 @@ _TEM_FILTER = "TEM sounding (*.csv *.txt *.dat *.npz);;All files (*)"
 #: a disturbance with every 30 s burst schedule.
 _RECEIVER_PERIODS = (4.0, 30.0)
 _EXAMPLE_SITE = "data/MT/NMX20.xml"
+#: Median squared coherence of E with H under which a processed site is warned
+#: of as noise: a test run whose electrodes measured nothing gave 0.01, and a
+#: median this low means most bands hold no signal that E and H share.
+_LOW_COHERENCE = 0.3
 #: Share of a channel's full scale read as clipped: a decimated stream's
 #: filter rounds the flat top of a clipped stretch off a little below it.
 _CLIP_LEVEL = 0.995
@@ -483,6 +488,12 @@ class MTProcessingModule(BaseModule):
         defaults = mt.ProcessingConfig()
         self._window = self._ispin(defaults.window_length, 16, 65536)
         self._overlap = self._ispin(defaults.overlap, 0, 32768)
+        self._overlap.setToolTip("Samples that neighbouring windows share; always below the window length "
+                                 "(a window that overlapped by its whole length would never advance).")
+        # The overlap cannot reach the window: no window would then advance, and the
+        # processing failed with "no band had enough data".
+        self._window.valueChanged.connect(self._limit_overlap)
+        self._limit_overlap(self._window.value())
         form.addRow("Window", merged_row(self._window, "samples, overlap", self._overlap))
         self._decimation = self._ispin(defaults.decimation_factor, 2, 16)
         self._levels = self._ispin(0, 0, 20)
@@ -689,12 +700,18 @@ class MTProcessingModule(BaseModule):
         self._water.toggled.connect(lambda _c: self._sync_options())
         form.addRow(self._water)
         self._rhos = self._dspin(20.0, 0.01, 10000.0, 1.0, 2)
+        # Waxman-Smits takes the rock's resistivity when saturated, not the pore
+        # water's: the row was labelled "Pore water", inviting a value some
+        # porosity^-m (about ten) times too low.
+        self._rhos.setToolTip(
+            "Resistivity of the rock when fully saturated (Waxman-Smits ρs), not of the "
+            "pore water. From the water's resistivity it is about ρw · porosity^-m (Archie).")
         self._sat_n = self._dspin(2.0, 1.0, 5.0, 0.1, 2)
         self._porosity = self._dspin(0.3, 0.01, 0.9, 0.01, 3)
         self._sigma_sur = self._dspin(0.0, 0.0, 1.0, 0.001, 4)
-        self._water_row = merged_row(self._rhos, "Ω·m water, n", self._sat_n)
+        self._water_row = merged_row(self._rhos, "Ω·m, n", self._sat_n)
         self._porosity_row = merged_row(self._porosity, "porosity, σsur", self._sigma_sur, "S/m")
-        form.addRow("Pore water", self._water_row)
+        form.addRow("Saturated rock", self._water_row)
         form.addRow("Rock", self._porosity_row)
 
         run = QGroupBox("Run"); rv = QVBoxLayout(run)
@@ -1356,7 +1373,10 @@ class MTProcessingModule(BaseModule):
             where = (f"azimuth {azimuth:.0f}°, so the strike normal to it is "
                      f"{(azimuth + 90.0) % 180.0:.0f}°" if azimuth is not None
                      else f"no coordinates, so spaced {self._spacing.value():g} m apart")
-            self._profile_info.setText(f"<b>{len(sites)} sites over {np.ptp(positions):.0f} m</b>; {where}.")
+            self._profile_info.setText(f"<b>{len(sites)} sites over {np.ptp(positions):.0f} m</b>; {where}."
+                                       + (" Two of them are at the same place: untick one."
+                                          if np.diff(np.sort(np.asarray(positions, dtype=float))).min() < 1.0
+                                          else ""))
         self._draw_phase_tensors()
 
     # -- drawing -------------------------------------------------------------
@@ -1525,6 +1545,14 @@ class MTProcessingModule(BaseModule):
             self._active_progress.setVisible(False)
             self._active_progress = None
 
+    def _limit_overlap(self, window: int) -> None:
+        """Keep the overlap below the window; one left above it is cut back to fit, and said."""
+        before = int(self._overlap.value())
+        self._overlap.setMaximum(max(int(window) - 1, 0))
+        if int(self._overlap.value()) < before:
+            self.log(f"Overlap lowered from {before} to {int(self._overlap.value())} samples: it stays "
+                     "below the window length.", "info")
+
     def _periodic_periods(self) -> List[float]:
         """The Periodic noise field's periods in seconds; an empty field is none."""
         text = self._periodic.text().replace(";", ",").replace(" ", ",")
@@ -1584,6 +1612,10 @@ class MTProcessingModule(BaseModule):
             # the data on disk.
             parameters = self._processing_parameters()
             parameters["reader"] = dict(self._recording_options)
+            if not any(run.station for run in runs):
+                # A receiver that was not told a station name: the site is called by the recording's.
+                recording = Path(self._recording_path)
+                parameters["station"] = recording.name if recording.is_dir() else recording.stem
             if self._rates.currentData() is not None:
                 parameters["sample_rate"] = float(self._rates.currentData())
             inputs = {"recording": ArtifactRef.from_path(
@@ -1626,10 +1658,17 @@ class MTProcessingModule(BaseModule):
         self._add_site(tf, source)
         self._go_to(self._sounding_pane)
         metrics = result.metrics
-        self.log(f"{tf.station or 'Site'}: {tf.n_frequencies} frequencies, periods "
-                 f"{tf.period.min():.3g}–{tf.period.max():.3g} s; median coherence "
-                 f"{metrics.get('median_coherence', float('nan')):.2f}, median Zxy error "
-                 f"{100 * metrics.get('median_relative_error_zxy', float('nan')):.1f} %.", "success")
+        coherence = float(metrics.get("median_coherence", float("nan")))
+        summary = (f"{tf.station or 'Site'}: {tf.n_frequencies} frequencies, periods "
+                   f"{tf.period.min():.3g}–{tf.period.max():.3g} s; median coherence "
+                   f"{coherence:.2f}, median Zxy error "
+                   f"{100 * metrics.get('median_relative_error_zxy', float('nan')):.1f} %.")
+        if coherence < _LOW_COHERENCE:   # False for nan: nothing is said of a coherence not recorded
+            self.log(summary + " That coherence is low: the electric and magnetic fields hardly agree, so "
+                     "the curve is mostly noise. Check the electrodes, cables and coil connections, and "
+                     "that the recording was made at a site and not on the bench.", "warn")
+        else:
+            self.log(summary, "success")
 
     def _run_1d(self) -> Dict[str, Any]:
         site = self._current_site()
@@ -1713,6 +1752,14 @@ class MTProcessingModule(BaseModule):
             return {"status": "failed", "error": "A run is in progress."}
         try:
             positions, azimuth = self._site_positions(sites)
+            gaps = np.diff(np.sort(np.asarray(positions, dtype=float)))
+            if gaps.size and float(gaps.min()) < 1.0:
+                # The same site ticked twice (an example and its exported copy)
+                # ran a six-minute 2D inversion of one place.
+                message = ("Two ticked sites are at the same place (less than 1 m apart); "
+                           "a profile needs sites at different positions. Untick the copy.")
+                self.log(message, "warn")
+                return {"status": "failed", "error": message}
             run = self.begin_persisted_run("mt.invert_profile", "mt.invert_profile")
             refs = [ArtifactRef.from_path(self._site_file(site, run.inputs_dir, k), artifact_id=f"mt:site:{k}",
                                           kind="mt_transfer_function", base_dir=run.run_dir)
@@ -1928,7 +1975,8 @@ class MTProcessingModule(BaseModule):
                           "'hy': 270}: degrees clockwise from north, for channels laid out "
                           "differently from what the receiver recorded; null keeps the recorded "
                           "direction; the recording is read again). "
-                          "Processing: window_length, overlap, decimation_factor, n_levels, huber, "
+                          "Processing: window_length, overlap (below the window), "
+                          "decimation_factor, n_levels, huber, "
                           "redescend, min_points, prewhiten, tipper, allow_uncalibrated, "
                           "periodic_noise (periods in s of interference on the receiver's clock "
                           "to subtract, e.g. [4, 30]; [] for none), periodic_cycles (repeats "
@@ -1942,8 +1990,9 @@ class MTProcessingModule(BaseModule):
                           "with the signal), bands_per_decade (overlapping bands, 10 by "
                           "default on this page; 0 for EMTF's). 1D: mode "
                           "(det/xy/yx/both), n_layers, target_rms, error_floor, static_shift, "
-                          "tem_file, tem_loop_radius, tem_error, water_content, rhos, n, porosity, "
-                          "sigma_sur. 2D: modes (te/tm/both), strike (number or 'auto'), "
+                          "tem_file, tem_loop_radius, tem_error, water_content, rhos (the "
+                          "saturated rock's resistivity in ohm m, not the pore water's), n, "
+                          "porosity, sigma_sur. 2D: modes (te/tm/both), strike (number or 'auto'), "
                           "site_spacing, error_floor_2d, max_iterations, n_frequencies.")},
                 {"name": "process", "args": {},
                  "desc": "Estimate the impedance and tipper of the loaded recording."},
@@ -2019,27 +2068,40 @@ class MTProcessingModule(BaseModule):
             runs = read["runs"]
             self._on_recording_read(source, runs, is_remote, options=options,
                                     saturated=read["saturated"], coils=read["coils"],
-                                    periodic=read["periodic"])
+                                    periodic=read["periodic"], powerline=read.get("powerline"))
             result["remote_runs" if is_remote else "runs"] = len(runs)
         result["sample_rates"] = sorted({float(r.sample_rate) for r in self._runs}, reverse=True)
         return result
 
     def _agent_add_sites(self, paths: Any) -> Dict[str, Any]:
         items = paths if isinstance(paths, (list, tuple)) else [paths]
-        added, failed = [], []
+        added, failed, problems = [], [], []
         for item in items:
             if not item:
                 continue
             path = Path(str(item))
-            sources = [path]
-            if path.is_dir():
+            sources, problem = [path], ""
+            if not path.exists():
+                sources, problem = [], f"{path} does not exist."
+            elif path.is_dir():
                 sources = sorted({p for pattern in mt.TRANSFER_FUNCTION_PATTERNS
                                   for p in path.glob(pattern) if mt.is_transfer_function_file(p)})
+                if not sources:
+                    problem = (f"No site was found in {path}: it holds no EDI, EMTF XML, "
+                               "Z- or J-file.")
+            if problem:
+                self.log(problem, "warn")
+                problems.append(problem)
+                failed.append(path.name or str(path))
             for source in sources:
                 (added if self._add_site_file(source) else failed).append(source.name)
         if not added:
-            return {"status": "failed", "error": "No site could be read.", "failed": failed}
-        return {"status": "ok", "added": added, "failed": failed, "sites": len(self._sites)}
+            return {"status": "failed", "error": " ".join(problems) or "No site could be read.",
+                    "failed": failed}
+        result = {"status": "ok", "added": added, "failed": failed, "sites": len(self._sites)}
+        if problems:
+            result["problems"] = problems
+        return result
 
     def _site_index(self, site: Any) -> Optional[int]:
         if isinstance(site, (int, float)) or (isinstance(site, str) and site.isdigit()):
@@ -2118,27 +2180,44 @@ class MTProcessingModule(BaseModule):
             if str(value).lower() == "auto":
                 self._strike_auto.setChecked(True)
             else:
+                set_in_range(self._strike, value)
                 self._strike_auto.setChecked(False)
-                self._strike.setValue(float(value))
+
+        def powerline(value: Any) -> None:
+            """``50`` or ``60``, the grid whose hum is notched; null for off. Nothing else is offered."""
+            if not value:
+                self._powerline.setCurrentIndex(0)
+                return
+            index = self._powerline.findData(float(value))
+            if index < 0:
+                offered = " or ".join(f"{self._powerline.itemData(k):g}" for k in range(1, self._powerline.count()))
+                raise ValueError(f"must be {offered} (the grid's frequency in Hz), or null for off")
+            self._powerline.setCurrentIndex(index)
+
+        def overlap(value: Any) -> None:
+            window = int(self._window.value())
+            if not 0 <= int(value) < window:
+                raise ValueError(f"must be 0 or more and below the window length ({window} samples)")
+            self._overlap.setValue(int(value))
 
         handlers = {
-            "window_length": lambda v: self._window.setValue(int(v)),
-            "overlap": lambda v: self._overlap.setValue(int(v)),
-            "decimation_factor": lambda v: self._decimation.setValue(int(v)),
-            "n_levels": lambda v: self._levels.setValue(int(v or 0)),
-            "huber": lambda v: self._huber.setValue(float(v)),
-            "redescend": lambda v: self._redescend.setValue(float(v)),
-            "min_points": lambda v: self._min_points.setValue(int(v)),
+            "window_length": lambda v: set_in_range(self._window, v, int),
+            "overlap": overlap,
+            "decimation_factor": lambda v: set_in_range(self._decimation, v, int),
+            "n_levels": lambda v: set_in_range(self._levels, v or 0, int),
+            "huber": lambda v: set_in_range(self._huber, v),
+            "redescend": lambda v: set_in_range(self._redescend, v),
+            "min_points": lambda v: set_in_range(self._min_points, v, int),
             "prewhiten": lambda v: self._prewhiten.setChecked(bool(v)),
             "tipper": lambda v: self._tipper.setChecked(bool(v)),
             "allow_uncalibrated": lambda v: self._uncalibrated.setChecked(bool(v)),
-            "tapers": lambda v: self._tapers.setValue(int(v or 1)),
+            "tapers": lambda v: set_in_range(self._tapers, 1 if v is None else v, int),
             "bounded_influence": lambda v: self._bounded.setChecked(bool(v)),
-            "min_coherence": lambda v: self._coherence.setValue(float(v or 0.0)),
+            "min_coherence": lambda v: set_in_range(self._coherence, v or 0.0),
             "jackknife": lambda v: self._jackknife.setChecked(bool(v)),
             "multi_window": lambda v: self._multi_window.setChecked(bool(v)),
-            "noise_classes": lambda v: self._noise_classes.setValue(int(v or 0)),
-            "bands_per_decade": lambda v: self._per_decade.setValue(int(v or 0)),
+            "noise_classes": lambda v: set_in_range(self._noise_classes, v or 0, int),
+            "bands_per_decade": lambda v: set_in_range(self._per_decade, v or 0, int),
             "band_setup": lambda v: self._band_setup.setText(str(v or "")),
             "calibration": lambda v: self._calibration.setText(str(v or "")),
             "coils": coil_choice,
@@ -2146,32 +2225,32 @@ class MTProcessingModule(BaseModule):
             "periodic_noise": lambda v: self._periodic.setText(
                 ", ".join(f"{float(p):g}" for p in (v if isinstance(v, (list, tuple)) else [v]) if p)
                 if v else ""),
-            "periodic_cycles": lambda v: self._periodic_cycles.setValue(int(v or 31)),
-            "powerline": lambda v: self._powerline.setCurrentIndex(
-                max(self._powerline.findData(float(v)), 0) if v else 0),
+            "periodic_cycles": lambda v: set_in_range(self._periodic_cycles, v or 31, int),
+            "powerline": powerline,
             "mode": lambda v: combo(self._mode, v),
-            "n_layers": lambda v: self._layers.setValue(int(v)),
-            "target_rms": lambda v: self._target_rms.setValue(float(v)),
-            "error_floor": lambda v: self._error_floor_1d.setValue(float(v)),
+            "n_layers": lambda v: set_in_range(self._layers, v, int),
+            "target_rms": lambda v: set_in_range(self._target_rms, v),
+            "error_floor": lambda v: set_in_range(self._error_floor_1d, v),
             "static_shift": lambda v: self._static_shift.setChecked(bool(v)),
             "tem_file": lambda v: self._tem.setText(str(v or "")),
-            "tem_loop_radius": lambda v: self._tem_radius.setValue(float(v)),
-            "tem_error": lambda v: self._tem_error.setValue(float(v)),
+            "tem_loop_radius": lambda v: set_in_range(self._tem_radius, v),
+            "tem_error": lambda v: set_in_range(self._tem_error, v),
             "water_content": lambda v: self._water.setChecked(bool(v)),
-            "rhos": lambda v: self._rhos.setValue(float(v)),
-            "n": lambda v: self._sat_n.setValue(float(v)),
-            "porosity": lambda v: self._porosity.setValue(float(v)),
-            "sigma_sur": lambda v: self._sigma_sur.setValue(float(v)),
+            "rhos": lambda v: set_in_range(self._rhos, v),
+            "n": lambda v: set_in_range(self._sat_n, v),
+            "porosity": lambda v: set_in_range(self._porosity, v),
+            "sigma_sur": lambda v: set_in_range(self._sigma_sur, v),
             "modes": lambda v: combo(self._modes_2d, "+".join(v) if isinstance(v, list) else v),
             "strike": strike,
-            "site_spacing": lambda v: self._spacing.setValue(float(v)),
-            "error_floor_2d": lambda v: self._error_floor_2d.setValue(float(v)),
-            "max_iterations": lambda v: self._iterations_2d.setValue(int(v)),
-            "n_frequencies": lambda v: self._n_freq_2d.setValue(int(v)),
+            "site_spacing": lambda v: set_in_range(self._spacing, v),
+            "error_floor_2d": lambda v: set_in_range(self._error_floor_2d, v),
+            "max_iterations": lambda v: set_in_range(self._iterations_2d, v, int),
+            "n_frequencies": lambda v: set_in_range(self._n_freq_2d, v, int),
         }
         applied: Dict[str, Any] = {}
         ignored: Dict[str, str] = {}
-        for key, value in params.items():
+        # The window first: the overlap that goes with it is checked against the new length.
+        for key, value in sorted(params.items(), key=lambda item: item[0] != "window_length"):
             handler = handlers.get(key)
             if handler is None:
                 ignored[key] = "unknown parameter"

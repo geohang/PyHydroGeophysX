@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QHBoxLayout,
     QLabel,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QStackedWidget,
@@ -31,6 +32,7 @@ from PyHydroGeophysX.qt_apps.widgets import colormaps as cmaps
 from PyHydroGeophysX.qt_apps.widgets.flow_layout import FlowLayout, group
 from PyHydroGeophysX.qt_apps.widgets import length_units
 from PyHydroGeophysX.qt_apps.widgets.coalesce import Coalesced
+from PyHydroGeophysX.qt_apps.widgets.pop_out import PopOutHost
 from PyHydroGeophysX.qt_apps.widgets.readout import navigation_toolbar
 from PyHydroGeophysX.visualization.axis_units import set_section_axes, vertical_axis
 from PyHydroGeophysX.visualization.ert_style import (
@@ -98,8 +100,10 @@ class MeshResultView(QWidget):
 
     def __init__(self, parent=None, *, colormaps=None) -> None:
         super().__init__(parent)
-        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
         from matplotlib.figure import Figure
+
+        from PyHydroGeophysX.qt_apps.qt_utils import Debouncer
+        from PyHydroGeophysX.qt_apps.widgets.settled_canvas import SettledCanvas
 
         self._fig = Figure(figsize=(7.5, 4.2))
         # Every drawing starts from the same layout state (see _redraw_now): the
@@ -107,7 +111,9 @@ class MeshResultView(QWidget):
         self._subplot_defaults = {
             name: getattr(self._fig.subplotpars, name)
             for name in ("left", "right", "bottom", "top", "wspace", "hspace")}
-        self._canvas = FigureCanvasQTAgg(self._fig)
+        # Renders once a resize has settled; meanwhile the last picture is
+        # stretched, so dragging a splitter does not draw the section per step.
+        self._canvas = SettledCanvas(self._fig)
         # Below this a section is not readable anyway, and matplotlib gives up on
         # fitting the title and the colorbar around an equal-aspect axes - which
         # is how the title ends up cut off by the top of the panel.
@@ -126,6 +132,25 @@ class MeshResultView(QWidget):
         # the subdivided mesh, the contour grid - is kept until the result
         # changes, under a version that every new result bumps.
         self._pending_draw = Coalesced(lambda: self._redraw_now(), self)
+        # A section drawn while its tab was hidden is laid out for a canvas a
+        # few pixels across, and the layout's fixed positions then kept it at
+        # 60 x 30 px in a 630 x 520 panel once shown: lay it out again for the
+        # size the canvas takes.
+        self._pending_layout = Coalesced(self._relayout_and_draw, self)
+        self._canvas.settled.connect(self._on_canvas_settled)
+        # The layout engine is put aside once it has stopped moving the axes
+        # (_layout_settled): a pan or a zoom draws many frames of the same
+        # content, and laying each one out again took up to half of its time
+        # and shifted the axes under the pointer. The view is laid out again
+        # when it has stopped moving.
+        self._canvas.mpl_connect("draw_event", self._layout_settled)
+        self._canvas.mpl_connect("button_press_event", self._on_canvas_button)
+        self._canvas.mpl_connect("button_release_event", self._on_canvas_button)
+        self._view_settle = Debouncer(self._view_stopped, 150, self)
+        self._view_limits = None
+        self._view_moving = False  # the limits changed and the layout has not followed
+        self._button_down = False  # a drag on the canvas is under way
+        self._laid_out = None      # where the last drawing's layout put the axes
         self._version = 0
         self._derived: dict = {}
         self._drawn = None        # what the figure on screen was drawn from
@@ -289,17 +314,32 @@ class MeshResultView(QWidget):
         # A model on a 3-D mesh is drawn in an interactive volume view instead
         # of the section, made the first time one arrives (_draw_volume).
         self._body = QWidget()
+        # The section and its controls can be opened in a window of their own
+        # (widgets.pop_out): larger, on another screen, or kept in sight while
+        # another page is open.
+        self._pop_out = PopOutHost(self._body, title="Section", settings_key="section")
+        pop_button = self._pop_out.button()
+        # As tall as the row already is: the button is a few pixels taller
+        # than the colour-map box beside it, and the row growing to fit it
+        # would take those pixels from the section.
+        policy = pop_button.sizePolicy()
+        policy.setVerticalPolicy(QSizePolicy.Ignored)
+        pop_button.setSizePolicy(policy)
+        colour_row.addWidget(pop_button)
+        # The body is placed in this view before its controls are placed in
+        # it: Qt restyles everything inside a widget each time that widget is
+        # given a parent, so filling it first restyled every control twice.
+        self._stack = QStackedWidget()
+        self._stack.addWidget(self._pop_out)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self._stack)
         layout = QVBoxLayout(self._body)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addLayout(bar)
         layout.addLayout(colour_row)
         layout.addWidget(self._canvas, stretch=1)
         layout.addWidget(self._cov_note)
-        self._stack = QStackedWidget()
-        self._stack.addWidget(self._body)
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(self._stack)
         self._shared_colormaps = colormaps
         self._volume = None
         self._volume_page = None      # the volume view and, beside it, the side panels
@@ -480,6 +520,9 @@ class MeshResultView(QWidget):
                 field_metadata={name: metadata})
             self._volume_version = key
         self._place_side_panels(True)
+        # The page shows the volume now; a section left in its own window
+        # would be showing the result before this one.
+        self._pop_out.dock()
         self._stack.setCurrentWidget(self._volume_page)
         return True
 
@@ -612,7 +655,7 @@ class MeshResultView(QWidget):
             if not self._draw_volume(mesh, values, scalar_cov):
                 # No volume view here: say so on the canvas, which cannot draw it.
                 self._place_side_panels(False)
-                self._stack.setCurrentWidget(self._body)
+                self._stack.setCurrentWidget(self._pop_out)
                 self._fig.clear()
                 self._fig.text(0.5, 0.5, f"{self._title or 'A 3-D model'}: "
                                f"{np.asarray(values).size} cells in 3-D; the interactive "
@@ -621,7 +664,8 @@ class MeshResultView(QWidget):
                 self._canvas.draw_idle()
             return
         self._place_side_panels(False)
-        self._stack.setCurrentWidget(self._body)
+        self._stack.setCurrentWidget(self._pop_out)
+        self._pop_out.set_title(self._title or "Section")
 
         import pygimli as pg
 
@@ -751,6 +795,13 @@ class MeshResultView(QWidget):
                 )
                 clip_axes_to_polygon(ax, clip_polygon, outline=True, tighten=True)
             if mappable is not None:
+                # The layout engine goes on before the colorbar, now that pyGIMLi
+                # has drawn: a colorbar made under none cannot be laid out by the
+                # constrained engine afterwards ("Engine not changed"), and the
+                # fallback, tight_layout, fixed it at the panel's full height
+                # beside a short section. "compressed" is the constrained layout
+                # for an equal-aspect axes: its colorbar follows the section.
+                self._fig.set_layout_engine("compressed")
                 cbar = self._fig.colorbar(mappable, ax=ax, shrink=0.85, pad=0.02)
                 cbar.set_label(label)
                 if drew_contour:
@@ -783,6 +834,7 @@ class MeshResultView(QWidget):
                     transform=ax.transAxes, wrap=True)
             ax.axis("off")
         self._relayout()
+        self._watch_view()
         self._canvas.draw_idle()
 
     def _style(self, show_coverage: bool, values):
@@ -908,8 +960,114 @@ class MeshResultView(QWidget):
                 self._set_contour_ticks(cbar, bool(drawn.get("log")))
         except Exception:  # noqa: BLE001 - draw from scratch instead
             return False
+        self._lay_out_next_draw()
         self._canvas.draw_idle()
         return True
+
+    def _on_canvas_settled(self) -> None:
+        """Lay the figure out for the size its canvas has taken."""
+        if not self._fig.axes:
+            return
+        self._pending_layout.request()
+        if self._canvas.isVisible():
+            # Now, before the canvas draws at its new size: that drawing is
+            # then the laid-out one, not one more before it.
+            self._pending_layout.flush()
+
+    def _lay_out_next_draw(self) -> None:
+        """Have the next drawing lay the figure out again (see _layout_settled)."""
+        self._laid_out = None
+        try:
+            self._fig.set_layout_engine("compressed")
+        except Exception:  # noqa: BLE001 - layout is cosmetic, never fatal
+            pass
+
+    def _layout_settled(self, event=None) -> None:
+        """Put the layout engine aside once it has stopped moving the axes.
+
+        The engine takes a few drawings to settle, each moving the axes by a
+        fraction of a pixel, and after that it runs to no effect. So it stays
+        on until a drawing leaves the axes where the one before put them, and
+        every drawing up to there is the one it always was. Whatever changes
+        what there is to lay out - a new drawing, new colours, a new canvas
+        size, a view that has stopped moving - asks for the engine again.
+        """
+        if self._drawn is None:
+            return
+        if self._view_moving:
+            # Counted from the end of the frame: one that takes longer than the
+            # wait would otherwise look like the view having stopped.
+            self._view_settle.trigger()
+        try:
+            placed = self._axes_places()
+            before, self._laid_out = self._laid_out, placed
+            if before is None or self._moved(before, placed):
+                return                      # still settling: the next drawing lays it out too
+            self._fig.set_layout_engine("none")
+        except Exception:  # noqa: BLE001 - the engine then stays on, as it always was
+            pass
+
+    def _axes_places(self) -> list:
+        return [ax.get_position().bounds for ax in self._fig.axes]
+
+    @staticmethod
+    def _moved(before: list, after: list) -> bool:
+        return (len(before) != len(after)
+                or any(abs(a - b) > 1e-7 for one, other in zip(before, after)
+                       for a, b in zip(one, other)))
+
+    def _watch_view(self) -> None:
+        """Lay the section out again once a pan or a zoom has stopped."""
+        if not self._fig.axes:
+            return
+        ax = self._fig.axes[0]
+        self._view_limits = (ax.get_xlim(), ax.get_ylim())
+        ax.callbacks.connect("xlim_changed", self._on_view_changed)
+        ax.callbacks.connect("ylim_changed", self._on_view_changed)
+
+    def _on_view_changed(self, ax) -> None:
+        limits = (ax.get_xlim(), ax.get_ylim())
+        # Only for limits that moved: a drawing may set the same ones again.
+        if limits != self._view_limits:
+            self._view_limits = limits
+            self._view_moving = True
+            self._view_settle.trigger()
+
+    def _on_canvas_button(self, event) -> None:
+        self._button_down = event.name == "button_press_event"
+        if not self._button_down and self._view_moving:
+            self._view_settle.trigger()
+
+    def _view_stopped(self) -> None:
+        """Lay the figure out for the view a pan or a zoom has ended on.
+
+        The section is drawn again only if that moves the axes; a pan along
+        the line usually leaves them where they are.
+        """
+        if self._button_down:
+            return                          # mid-drag: the release asks again
+        self._view_moving = False
+        if not self._fig.axes or self._canvas.width() <= 1 or self._canvas.height() <= 1:
+            return
+        try:
+            shown = self._axes_places()
+            self._laid_out = None
+            self._fig.set_layout_engine("compressed")
+            # The engine alone, not _relayout: drawing without rendering clears
+            # the canvas, which is right only when a drawing follows.
+            self._fig.get_layout_engine().execute(self._fig)
+            if self._moved(shown, self._axes_places()):
+                self._canvas.draw_idle()
+                return
+            self._laid_out = shown
+            self._fig.set_layout_engine("none")
+        except Exception:  # noqa: BLE001 - lay it out and draw, as a resize does
+            self._pending_layout.request()
+
+    def _relayout_and_draw(self) -> None:
+        if self._fig.axes and self._canvas.width() > 1 and self._canvas.height() > 1:
+            self._relayout()
+            self._canvas.draw_idle()
 
     def _relayout(self) -> None:
         """Re-run the figure layout once pyGIMLi has finished drawing.
@@ -919,10 +1077,11 @@ class MeshResultView(QWidget):
         height. On an equal-aspect section - which is most of them - the title
         then lands above the canvas and is cut off by its top edge. Handing the
         figure back to a real layout engine here puts that space back, and keeps
-        it correct when the panel is resized.
+        it correct when the panel is resized ("compressed": see _redraw_now).
         """
+        self._laid_out = None
         try:
-            self._fig.set_layout_engine("constrained")
+            self._fig.set_layout_engine("compressed")
             self._fig.draw_without_rendering()
         except Exception:  # noqa: BLE001 - fall back rather than lose the figure
             try:

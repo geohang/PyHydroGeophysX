@@ -173,7 +173,11 @@ def hydro_to_gravity(
         engine="geoana",
     )
 
-    clean_mgal = np.asarray(simulation.dpred(rho_gcc), dtype=float).ravel()
+    # Positive downward, a gravity anomaly's sense: SimPEG's gz points up, which
+    # made water in the pores pull the stations' gravity down.
+    from PyHydroGeophysX.inversion.gravmag import simpeg_gz_down_sign
+
+    clean_mgal = simpeg_gz_down_sign() * np.asarray(simulation.dpred(rho_gcc), dtype=float).ravel()
     rng = np.random.default_rng(seed)
     uncertainty = noise_level * np.maximum(np.abs(clean_mgal), 1e-6)
     noisy_mgal = clean_mgal + rng.normal(scale=uncertainty, size=clean_mgal.size)

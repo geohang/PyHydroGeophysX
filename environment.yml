@@ -1,16 +1,26 @@
 name: pyhydrogeophysx
 channels:
-  - gimli
   - conda-forge
   - nodefaults
-# This development environment pins Python 3.11 and installs PyGIMLi through
-# the configured Conda channels, including its compiled core.
+# conda provides Python; pip installs the scientific stack, PyGIMLi included.
+# PyGIMLi's pip wheels (pgcore) carry their compiled libraries and NumPy 2 on
+# Windows, Linux and macOS 26 (Apple silicon), so a later pip install cannot
+# leave NumPy and PyGIMLi's core built for different versions. The gimli conda
+# channel's Windows build is older (pgcore 1.5.0, NumPy 1.26 only), and NumPy
+# from conda-forge on Windows threads with MKL's OpenMP runtime, which cannot
+# share a process with Torch's (the ADTLERT engine). Python 3.12 is the version
+# every one of those wheels is built for. On an older or Intel Mac, where pip
+# has no pgcore wheel, install PyGIMLi from the gimli channel instead:
+# https://geohang.github.io/PyHydroGeophysX/installation.html#conda-environment
 dependencies:
-  - python=3.11
+  - python=3.12
   - pip
-  - pygimli>=1.5.5,<2.0
   - pip:
-      # Install the web app and remaining scientific dependencies through pip.
+      - numpy>=2,<3
+      - pygimli>=1.5.5,<2.0
+      # PyGIMLi's compiled core, named so that pip stops where no wheel fits
+      # rather than install PyGIMLi without it.
+      - pgcore>=1.5.5,<2.0
       - scipy>=1.8,<3.0
       - matplotlib>=3.5,<4.0
       - pandas>=1.3

@@ -279,6 +279,24 @@ class GravMagAgent(BaseAgent):
         from PyHydroGeophysX.visualization.axis_units import set_length_axis
 
         names = ["Observed", "Regional", "Residual"] if qc["detrend"] else ["Observed"]
+        if qc.get("line"):
+            # A single line of stations has no map: its fields along the line.
+            profile = qc["profile"]
+            fig = figstyle.detached_figure((min(7.0, figstyle.MAX_FIGURE_WIDTH_IN), 4.0))
+            fig.set_layout_engine("constrained")
+            ax = fig.subplots()
+            for name in names:
+                ax.plot(profile["distance"], profile["fields"][name], marker=".",
+                        markersize=2.5, linewidth=1.0, label=name)
+            ax.set_title(f"{'Gravity' if kind == 'gravity' else 'Magnetic'} field along the line",
+                         fontsize=style.title_size)
+            set_length_axis(ax, "x", "Distance along the line", unit=style.length_unit,
+                            fontsize=style.label_size)
+            ax.set_ylabel(unit, fontsize=style.label_size)
+            ax.legend(fontsize=style.label_size)
+            path = figstyle.save(fig, os.path.join(output_dir, "gravmag_qc.png"), style)
+            self._log_execution(f"Saved visualization to {path}")
+            return path
         fig = figstyle.detached_figure((min(4.6 * len(names), figstyle.MAX_FIGURE_WIDTH_IN), 4.4))
         fig.set_layout_engine("constrained")
         axes = np.atleast_1d(fig.subplots(1, len(names)))

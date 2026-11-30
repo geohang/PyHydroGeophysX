@@ -208,10 +208,10 @@ def derive_markers_from_interface(
     """Classify the model mesh into layers using a (seismic) bedrock interface.
 
     Cells whose center elevation is at or above the interface get ``top_marker``
-    (e.g. regolith); cells below get ``bot_marker`` (e.g. bedrock). The result is
-    written as ``index_marker.npy`` in the model directory so the rest of the
-    Geophysics -> Hydro workflow can use it. Requires pygimli to load the
-    mesh.
+    (e.g. regolith); cells below get ``bot_marker`` (e.g. bedrock). The markers
+    are returned, and saved as ``qt_geo_inverse/index_marker_from_structure.npy``
+    under ``params['output_dir']`` (the model directory's own ``index_marker.npy``
+    is never overwritten). Requires pygimli to load the mesh.
     """
     try:
         import pygimli as pg

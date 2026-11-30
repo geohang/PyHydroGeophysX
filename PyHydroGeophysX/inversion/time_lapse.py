@@ -12,6 +12,10 @@ from scipy.sparse import block_diag as sparse_block_diag
 from scipy.sparse import csr_matrix, diags
 from scipy.sparse.linalg import lsqr
 
+from ..forward._primary_potentials import (
+    SharedPotentialERTModelling,
+    sharing_primary_potentials,
+)
 from ..forward.ert_forward import check_resistivity_model, ertforandjac2, ertforward2
 from ..solvers.linear_solvers import (
     block_tridiagonal_cholesky_solve,
@@ -472,11 +476,14 @@ class TimeLapseERTInversion(InversionBase):
                     float(self.parameters.get('absoluteCurrent', 0.1)))
                 dataerr.append(np.clip(err_i, 0.01, 0.50))
             
-            # Create forward operator; a 3-D series' steps share one.
+            # Create forward operator; a 3-D series' steps share one, and a
+            # profile's surveys each have their own, the primary potentials
+            # worked out for the first serving the others.
             if int(self.mesh.dim()) == 3 and self.fwd_operators:
                 self.fwd_operators.append(_StepForward(self.fwd_operators[0]._shared, dataert))
             else:
-                fwd_operator = ert.ERTModelling()
+                fwd_operator = (ert.ERTModelling() if int(self.mesh.dim()) == 3
+                                else SharedPotentialERTModelling())
                 fwd_operator.setData(dataert)
                 fwd_operator.setMesh(self.mesh)
                 self.fwd_operators.append(_StepForward(fwd_operator, dataert)
@@ -626,6 +633,7 @@ class TimeLapseERTInversion(InversionBase):
             H[here, there] = e
         return H
 
+    @sharing_primary_potentials
     def run(self, initial_model: Optional[np.ndarray] = None) -> TimeLapseInversionResult:
         """
         Run time-lapse ERT inversion.

@@ -33,12 +33,33 @@ pytestmark = pytest.mark.skipif(not DAS_FILES, reason="DAS-1 sample acquisitions
 
 @pytest.mark.parametrize("path", DAS_FILES, ids=lambda p: p.name)
 def test_every_sample_acquisition_reads_consistently(path: Path) -> None:
-    """The five repeats of one monitoring array must agree on its geometry."""
+    """Every acquisition addresses the same 56-electrode line, whatever its header.
+
+    November 2017 to May 2018 address cable 9 of a 280-electrode installation;
+    August 2018 addresses cable 1 of 112, and its instrument writes ``nan``
+    instead of a message where a reading failed. The electrodes a survey
+    addresses - the ones electrodes.dat positions, in order - and the readings
+    that succeeded must come out right either way.
+    """
+    raw = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+
+    def records(start, end):
+        first = next(i for i, l in enumerate(raw) if l.strip().startswith(start))
+        last = next(i for i, l in enumerate(raw) if l.strip().startswith(end))
+        return [l for l in raw[first + 1:last] if l.strip() and not l.lstrip().startswith("!")]
+
+    body = records("#data_start", "#data_end")
+    failed = [l for l in body if "out of range" in l or "nan" in l.split()]
+
     elec, df = parse_das1(path)
 
-    assert elec.shape == (280, 3)
+    assert elec.shape == (len(records("#elec_start", "#elec_end")), 3)
     assert np.isfinite(elec).all()
-    assert 940 <= len(df) <= 950
+    used = np.asarray(df.attrs["survey_electrodes"]) - 1
+    step = np.diff(elec[used, :2], axis=0)
+    assert len(used) == 56 and np.allclose(np.hypot(step[:, 0], step[:, 1]), 1.5)
+    assert len(df) == len(body) - len(failed)
+    assert np.isfinite(df["resist"]).all()
     assert {"a", "b", "m", "n", "resist", "dev", "ip"} <= set(df.columns)
 
 
@@ -158,6 +179,21 @@ def test_the_real_survey_pairs_without_collisions() -> None:
     assert paired % 2 == 0
     assert 0 < paired <= len(out)
     assert out["reciprocalErrRel"].dropna().max() < 0.10
+
+
+def test_every_quadrupole_of_a_layout_with_a_remote_electrode_keeps_its_own_pair() -> None:
+    """All 378 quadrupoles of nine electrodes, one remote (pyGIMLi's -1), each measured
+    both ways and disagreeing by its own 2e: a label two quadrupoles shared would
+    mix their readings, and their errors would no longer be 2e."""
+    pairs = [(p, q) for p in range(-1, 8) for q in range(p + 1, 8)]
+    quads = [(*one, *two) for i, one in enumerate(pairs) for two in pairs[i + 1:]
+             if not set(one) & set(two)]
+    e = 1e-3 * np.arange(1, len(quads) + 1)
+    rows = np.array(quads + [(m, n, a, b) for a, b, m, n in quads])
+    df = pd.DataFrame(rows, columns=list("abmn")).assign(resist=5.0 * np.concatenate([1 + e, 1 - e]))
+    out = reciprocal_errors(df, drop_failed=False)
+    np.testing.assert_allclose(out["reciprocalErrRel"].to_numpy(dtype=float), np.tile(2 * e, 2), rtol=1e-12)
+    np.testing.assert_allclose(out["reciprocalMean"].to_numpy(dtype=float), 5.0, rtol=1e-12)
 
 
 # --- Res2DInv general array --------------------------------------------------
@@ -623,6 +659,33 @@ def test_the_four_electrode_columns_share_one_numbering(tmp_path) -> None:
     coincident = ((quads[:, 0] == quads[:, 2]) | (quads[:, 0] == quads[:, 3])
                   | (quads[:, 1] == quads[:, 2]) | (quads[:, 1] == quads[:, 3]))
     assert not coincident.any()
+
+
+def test_a_bert_file_with_its_own_k_reads_the_resistance_it_was_formed_from(tmp_path) -> None:
+    """A BERT file giving apparent resistivity and its own k (a topography-aware
+    code's, say): its apparent resistivity is read with that k, kept as k_file,
+    so the resistance is rhoa / k with the file's k. ResIPy formed it with
+    factors of its own, a flat ground's, and the file's went unused: over a
+    2 m hill the resistances were 1.26 times the measured ones."""
+    pg = pytest.importorskip("pygimli")
+    pytest.importorskip("resipy")
+    from PyHydroGeophysX.data_processing.ert_io import load_ert_container
+
+    data = pg.DataContainerERT()
+    for x in range(8):
+        data.createSensor(pg.Pos(float(x), 0.0, 0.0))
+    for quad in ((0, 1, 2, 3), (1, 2, 3, 4), (2, 3, 4, 5), (3, 4, 5, 6), (0, 1, 3, 4)):
+        data.createFourPointData(data.size(), *quad)
+    own = np.array(pg.core.geometricFactors(data, dim=3)) * np.array([1.0, 1.3, 0.8, 1.1, 0.7])
+    resistance = np.array([2.0, 1.5, 1.2, 0.9, 0.4]) * np.sign(own)
+    data["k"], data["rhoa"], data["err"] = own, own * resistance, np.full(5, 0.02)
+    path = tmp_path / "survey.dat"
+    data.save(str(path), "a b m n rhoa k err")
+
+    loaded = load_ert_container(str(path), instrument="BERT")
+    np.testing.assert_allclose(np.array(loaded["k_file"]), own, rtol=1e-9)
+    np.testing.assert_allclose(np.array(loaded["rhoa"]) / np.array(loaded["k_file"]), resistance,
+                               rtol=1e-6)
 
 
 def test_the_pygimli_fallback_reads_resistances_and_percent_errors(tmp_path) -> None:
@@ -1184,6 +1247,10 @@ def test_rustmesh_backend_meshes_like_triangle_without_calling_it() -> None:
 
     from PyHydroGeophysX.core import rustmesh_backend as rb
 
+    # A folder called rustmesh on the path (the rustmesh repository checked out
+    # beside this one) imports as an empty namespace package.
+    if not hasattr(rustmesh, "triangulate"):
+        pytest.skip("rustmesh is not installed")
     if "keep_boundary" not in inspect.signature(rustmesh.triangulate).parameters:
         pytest.skip("rustmesh without keep_boundary")
     inner = pg.createGrid(np.arange(0.0, 20.5, 5.0), np.arange(-10.0, 0.5, 5.0), marker=2)
@@ -1266,3 +1333,36 @@ def test_electrodes_that_cover_an_area_keep_their_y(tmp_path, table, three_d, st
             flat.setSensorPosition(index, pg.Pos(x * stretch, y, 0.0))
         k = ert_io.analytic_geometric_factors(flat)
         assert np.allclose(data["k"], k) and np.allclose(data["rhoa"], k)
+
+
+def test_em31_readings_keep_their_mode_and_get_positions_only_between_close_fixes(tmp_path):
+    """A Geonics EM31 .G31 survey: values, dipole mode and logger time as written;
+    a GPS position interpolated in time between fixes, none before the first
+    fix or across a gap; an .R31 is read through the .G31 beside it."""
+    from PyHydroGeophysX.data_processing.emi import read_geonics_g31
+
+    (tmp_path / "survey.G31").write_text(
+        "GP31M W1.08 survey\r\n"
+        "L   1        BV1  S A0.2\r\n"
+        "T   26/03/2021 10:10:45\r\n"
+        "SV10       0.000    56.300     0.068 10:10:48.000\r\n"
+        "@,151049.00,4139.89146,N,09135.07016,W,2,12,0.74,10:10:49.000\r\n"
+        "SV10       1.000    56.000     0.030 10:10:49.500\r\n"
+        "SH10       2.000    55.000    -0.010 10:10:50.000\r\n"
+        "@,151051.00,4139.90146,N,09135.08016,W,2,12,0.74,10:10:51.000\r\n"
+        "SV10       3.000    57.000     0.100 10:10:52.000\r\n"
+        "@,151101.00,4139.95146,N,09135.08016,W,2,12,0.74,10:11:01.000\r\n")
+    (tmp_path / "survey.R31").write_bytes(b"EM31MK2 W108GPS2000   1\n")
+
+    survey = read_geonics_g31(tmp_path / "survey.R31")
+
+    assert survey["file"] == "survey.G31"
+    assert list(survey["mode"]) == ["V", "V", "H", "V"]
+    assert np.allclose(survey["station"], [0, 1, 2, 3])
+    assert np.allclose(survey["conductivity"], [56.3, 56.0, 55.0, 57.0])
+    assert np.allclose(survey["inphase"], [0.068, 0.030, -0.010, 0.100])
+    assert survey["time"][2] == np.datetime64("2021-03-26T10:10:50.000")
+    lat = 41 + np.array([np.nan, 39.89396, 39.89646, np.nan]) / 60
+    lon = -(91 + np.array([np.nan, 35.07266, 35.07516, np.nan]) / 60)
+    assert np.allclose(survey["latitude"], lat, equal_nan=True, rtol=0, atol=1e-10)
+    assert np.allclose(survey["longitude"], lon, equal_nan=True, rtol=0, atol=1e-10)

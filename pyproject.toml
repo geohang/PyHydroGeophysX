@@ -184,3 +184,10 @@ PyHydroGeophysX = [
     # The assistants' written procedures (agents/skills.py).
     "agents/assistants/*/skills/**/*",
 ]
+
+[tool.pytest.ini_options]
+# Load the package before any test module imports NumPy. On Windows with
+# ADTLERT and conda's MKL it sets MKL_THREADING_LAYER, which MKL reads once, as
+# NumPy is imported; set later, MKL's OpenMP runtime and Torch's abort the run
+# (PyHydroGeophysX/_internal/openmp.py).
+addopts = "-p PyHydroGeophysX._internal.openmp"

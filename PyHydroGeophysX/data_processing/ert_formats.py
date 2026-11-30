@@ -1672,9 +1672,27 @@ def _reciprocal_key(frame: pd.DataFrame) -> Tuple[pd.Series, np.ndarray]:
     compared. Ignoring that turns a perfectly good pair holding R and -R into an
     error of 200 %, and rejects it.
 
-    Returns the label and the multiplier (+1 or -1) that brings each row into the
-    canonical convention.
+    Returns the label, one integer per distinct quadrupole (pandas groups
+    integers far faster than tuples), and the multiplier (+1 or -1) that
+    brings each row into the canonical convention.
     """
+    quad, sign = _canonical_quadrupoles(frame)
+    if not len(quad):
+        return pd.Series(np.zeros(0, dtype=np.int64), index=frame.index), sign
+    shifted = quad - quad.min()          # pyGIMLi numbers a remote electrode -1
+    base = int(shifted.max()) + 1
+    if base ** 4 < 2 ** 63:
+        # The four electrodes as one number in base ``base``: one per quadrupole.
+        number = ((shifted[:, 0] * base + shifted[:, 1]) * base + shifted[:, 2]) * base + shifted[:, 3]
+        label = pd.factorize(number)[0]
+    else:
+        label = np.unique(quad, axis=0, return_inverse=True)[1]
+    return pd.Series(np.asarray(label, dtype=np.int64).reshape(-1), index=frame.index), sign
+
+
+def _canonical_quadrupoles(frame: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
+    """Each row's quadrupole as ``_reciprocal_key`` labels it - the lower pair
+    first, each pair sorted - and the sign that sorting the pairs implies."""
     current = frame[["a", "b"]].to_numpy(dtype=np.int64)
     potential = frame[["m", "n"]].to_numpy(dtype=np.int64)
 
@@ -1691,20 +1709,19 @@ def _reciprocal_key(frame: pd.DataFrame) -> Tuple[pd.Series, np.ndarray]:
         (current[:, 0] == potential[:, 0]) & (current[:, 1] > potential[:, 1]))
     low = np.where(swap[:, None], potential, current)
     high = np.where(swap[:, None], current, potential)
-    quad = np.column_stack([low, high])
-    return pd.Series([tuple(row) for row in quad], index=frame.index), sign
+    return np.column_stack([low, high]).reshape(-1, 4), sign
 
 
-def _reciprocal_direction(frame: pd.DataFrame, key: pd.Series) -> np.ndarray:
-    """Whether each row was measured with its dipoles exchanged against ``key``.
+def _reciprocal_direction(frame: pd.DataFrame) -> np.ndarray:
+    """Whether each row was measured with its dipoles exchanged.
 
-    ``key`` is ``_reciprocal_key``'s label, which puts the lower pair first; a
-    row whose current pair is that pair is one direction, a row injecting on
-    the other pair the reciprocal. Only rows of opposite directions pair.
+    ``_reciprocal_key`` labels a quadrupole with its lower pair first; a row
+    whose current pair is that pair is one direction, a row injecting on the
+    other pair the reciprocal. Only rows of opposite directions pair.
     """
     current = np.sort(frame[["a", "b"]].to_numpy(dtype=np.int64), axis=1)
-    first = np.array([label[:2] for label in key], dtype=np.int64).reshape(-1, 2)
-    return ~(current == first).all(axis=1)
+    quad, _ = _canonical_quadrupoles(frame)
+    return ~(current == quad[:, :2]).all(axis=1)
 
 
 def reciprocal_errors(
@@ -1760,8 +1777,8 @@ def reciprocal_errors(
     # A repeat in the same direction is not a reciprocal: a 1.00 / 1.08 stack
     # would read as a 7.7 % reciprocal error. Stack each direction first, then
     # compare the two directions.
-    exchanged = pd.Series(_reciprocal_direction(out, key), index=out.index)
-    stacks = canonical.groupby([key, exchanged]).transform("mean")
+    exchanged = pd.Series(_reciprocal_direction(out), index=out.index)
+    stacks = canonical.groupby(2 * key + exchanged.astype(np.int64)).transform("mean")
     normal = stacks.where(~exchanged).groupby(key).transform("mean")
     reverse = stacks.where(exchanged).groupby(key).transform("mean")
     paired = normal.notna() & reverse.notna()

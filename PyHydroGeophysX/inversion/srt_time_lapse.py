@@ -13,7 +13,7 @@ from pygimli.physics import TravelTimeManager
 from scipy.sparse import block_diag as sparse_block_diag
 from scipy.sparse import csr_matrix, diags, eye, issparse, kron
 
-from ..solvers.linear_solvers import generalized_solver
+from ..solvers.linear_solvers import block_tridiagonal_cholesky_solve, generalized_solver
 from .base import InversionBase, TimeLapseInversionResult
 from .temporal_weights import DEFAULT_LIMIT as DEFAULT_TEMPORAL_LIMIT
 from .temporal_weights import temporal_weights
@@ -105,6 +105,9 @@ class TimeLapseSRTInversion(InversionBase):
         self.Wt = None
         self.temporal_weight_report: Dict[str, Any] = {}
         self.n_cells: Optional[int] = None
+        self._Wm_single = None
+        self._WmTWm_block = None
+        self._pair_weights = None
         self._setup_complete = False
 
     @staticmethod
@@ -206,40 +209,80 @@ class TimeLapseSRTInversion(InversionBase):
         except (TypeError, AttributeError, ValueError):
             return csr_matrix(np.asarray(pg.utils.gmat2numpy(jacobian), dtype=float))
 
-    def _forward_and_jacobian(self, model_log_slowness: np.ndarray) -> Tuple[np.ndarray, Any]:
+    def _forward(self, model_log_slowness: np.ndarray) -> np.ndarray:
+        """Predicted travel times of every survey, stacked, without Jacobians."""
+        if self.n_cells is None:
+            raise RuntimeError("n_cells is undefined. Call setup() first.")
+        m2d = np.reshape(model_log_slowness, (self.n_cells, self.n_times), order="F")
+        return np.vstack([
+            np.asarray(fop.response(pg.Vector(np.exp(m2d[:, it]))), dtype=float).reshape(-1, 1)
+            for it, fop in enumerate(self.fops)])
+
+    def _forward_and_jacobian(self, model_log_slowness: np.ndarray,
+                              pred: Optional[np.ndarray] = None,
+                              with_raw: bool = False) -> Tuple[np.ndarray, Any]:
+        """Predicted travel times and the log-slowness Jacobian of one model.
+
+        ``pred``, the travel times of this very model when the caller has them
+        (the line-search trial it accepted), saves the forward runs: a
+        Dijkstra Jacobian is built from the slowness alone. ``with_raw`` also
+        returns each survey's Jacobian with respect to slowness, from which
+        the ray coverage is summed.
+        """
         if self.n_cells is None:
             raise RuntimeError("n_cells is undefined. Call setup() first.")
 
         m2d = np.reshape(model_log_slowness, (self.n_cells, self.n_times), order="F")
+        if pred is None:
+            pred = self._forward(model_log_slowness)
 
-        pred_blocks = []
         jac_blocks = []
+        raw_blocks = []
 
         for it, fop in enumerate(self.fops):
             s_it = np.exp(m2d[:, it])
-            pred_it = np.asarray(fop.response(pg.Vector(s_it)), dtype=float).reshape(-1, 1)
-            pred_blocks.append(pred_it)
-
             fop.createJacobian(pg.Vector(s_it))
             J_it = self._jacobian_to_csr(fop.jacobian())
-            J_log_it = J_it.multiply(s_it.reshape(1, -1))
-            jac_blocks.append(J_log_it)
+            jac_blocks.append(J_it.multiply(s_it.reshape(1, -1)).tocsr())
+            if with_raw:
+                raw_blocks.append(J_it)
 
-        pred = np.vstack(pred_blocks)
         J = sparse_block_diag(jac_blocks, format="csr")
+        if with_raw:
+            return pred, J, raw_blocks
         return pred, J
 
-    def _objective_terms(self, model_log_slowness: np.ndarray,
-                         reference: Optional[np.ndarray] = None) -> Tuple[float, float, float, float]:
-        """``(phi_d, phi_m, phi_t, chi2)`` of one stacked log-slowness model.
+    def _normal_blocks(self, jacobian_blocks, lam: float, alpha: float):
+        """The Gauss-Newton normal matrix as its blocks: ``(diagonal, couplings)``.
 
-        ``phi_m`` is the spatial roughness of the departure from ``reference``
-        (``None`` is a zero reference). ``run`` passes its starting model, the
-        reference its gradient and its acceptance test use: scored against a
-        zero reference instead, the line search charged every trial for the
-        roughness of the start model itself and stopped the descent early.
+        ``H = J^T Wd^2 J + lam Wm^T Wm + alpha Wt^T Wt``. ``J`` and ``Wm`` are
+        block diagonal, one survey per block, and ``Wt`` differences adjacent
+        surveys cell by cell, so ``H`` is block tridiagonal: ``diagonal[k]`` is
+        ``H[k, k]`` and ``couplings[k]`` the diagonal of ``H[k + 1, k]``, as
+        :func:`block_tridiagonal_cholesky_solve` takes them.
         """
-        pred, _ = self._forward_and_jacobian(model_log_slowness)
+        if self._WmTWm_block is None:
+            self._WmTWm_block = (self._Wm_single.T @ self._Wm_single).toarray()
+        pair = np.asarray(self._pair_weights, dtype=float) ** 2
+        idx = np.arange(self.n_cells)
+        diagonal, rows = [], 0
+        for k, J_k in enumerate(jacobian_blocks):
+            w2 = self.Wd_diag[rows:rows + J_k.shape[0]] ** 2
+            rows += J_k.shape[0]
+            A = np.asarray((J_k.T @ diags(w2) @ J_k).toarray(), dtype=float)
+            A += lam * self._WmTWm_block
+            if k:
+                A[idx, idx] += alpha * pair[k - 1]
+            if k < self.n_times - 1:
+                A[idx, idx] += alpha * pair[k]
+            diagonal.append(A)
+        couplings = [np.full(self.n_cells, -alpha * pair[k]) for k in range(self.n_times - 1)]
+        return diagonal, couplings
+
+    def _score(self, model_log_slowness: np.ndarray, reference: Optional[np.ndarray] = None
+               ) -> Tuple[Tuple[float, float, float, float], np.ndarray]:
+        """:meth:`_objective_terms` and the predicted travel times they came from."""
+        pred = self._forward(model_log_slowness)
         residual = self.t_obs - pred
 
         wd = self.Wd_diag.reshape(-1, 1)
@@ -252,7 +295,19 @@ class TimeLapseSRTInversion(InversionBase):
 
         phi_m = float(reg_spatial.T.dot(reg_spatial).item())
         phi_t = float(reg_temporal.T.dot(reg_temporal).item())
-        return phi_d, phi_m, phi_t, float(phi_d / max(self.t_obs.size, 1))
+        return (phi_d, phi_m, phi_t, float(phi_d / max(self.t_obs.size, 1))), pred
+
+    def _objective_terms(self, model_log_slowness: np.ndarray,
+                         reference: Optional[np.ndarray] = None) -> Tuple[float, float, float, float]:
+        """``(phi_d, phi_m, phi_t, chi2)`` of one stacked log-slowness model.
+
+        ``phi_m`` is the spatial roughness of the departure from ``reference``
+        (``None`` is a zero reference). ``run`` passes its starting model, the
+        reference its gradient and its acceptance test use: scored against a
+        zero reference instead, the line search charged every trial for the
+        roughness of the start model itself and stopped the descent early.
+        """
+        return self._score(model_log_slowness, reference)[0]
 
     def setup(self) -> None:
         if self.mesh is None:
@@ -306,6 +361,8 @@ class TimeLapseSRTInversion(InversionBase):
         Wm_single = self._apply_vertical_weighting(Wm_single)
 
         self.n_cells = int(Wm_single.shape[1])
+        self._Wm_single = Wm_single
+        self._WmTWm_block = None
         self.Wm = sparse_block_diag([Wm_single] * self.n_times, format="csr")
 
         # Adjacent-time differences without allocating dense cell-by-cell
@@ -320,6 +377,7 @@ class TimeLapseSRTInversion(InversionBase):
             mode=str(self.parameters.get("temporal_weighting", "interval")),
             limit=self.parameters.get("temporal_weight_limit", DEFAULT_TEMPORAL_LIMIT),
         )
+        self._pair_weights = np.asarray(pair_weights, dtype=float)
         self.Wt = kron(diags(pair_weights).dot(differences),
                        eye(self.n_cells), format="csr")
         self._setup_complete = True
@@ -371,13 +429,25 @@ class TimeLapseSRTInversion(InversionBase):
         dphi_tol = float(self.parameters.get("convergence_tolerance", 0.01))
         min_iterations = int(self.parameters.get("min_iterations", 5))
 
+        # spd_cholesky factors the block-tridiagonal normal matrix block by
+        # block, as TimeLapseERTInversion does: the same exact factorization
+        # without forming the (surveys x cells)^2 dense matrix, which was
+        # 1 GB for four surveys of 2870 cells. Other methods take it whole.
+        block_cholesky = str(self.parameters["method"]).lower().strip() == "spd_cholesky"
         # Geometry stays fixed during the run; only the scalar weights change.
-        spatial_gram = self.Wm.T.dot(self.Wm)
-        temporal_gram = self.Wt.T.dot(self.Wt)
+        spatial_gram = None if block_cholesky else self.Wm.T.dot(self.Wm)
+        temporal_gram = None if block_cholesky else self.Wt.T.dot(self.Wt)
 
         model_moved = False
+        # The travel times of the current model, once known: the line search
+        # solved them for the trial it accepted, so the next iteration needs
+        # only the Jacobian. ``raw_at_m``: the slowness Jacobians of the
+        # current model, when they were built for it.
+        pred_m: Optional[np.ndarray] = None
+        raw_at_m = None
         for iteration in range(int(self.parameters["max_iterations"])):
-            pred, J = self._forward_and_jacobian(m)
+            pred, J, raw = self._forward_and_jacobian(m, pred=pred_m, with_raw=True)
+            pred_m, raw_at_m = pred, raw
             residual = self.t_obs - pred
 
             wd = self.Wd_diag.reshape(-1, 1)
@@ -409,33 +479,41 @@ class TimeLapseSRTInversion(InversionBase):
             if d_phi < dphi_tol and iteration > min_iterations:
                 break
 
-            H_data = J.T.dot(self.Wd_sq.dot(J))
-            H_reg = lam * spatial_gram + alpha * temporal_gram
-            H = H_data + H_reg
-
             g_data = -J.T.dot(wd2 * residual)
             g_reg = lam * self.Wm.T.dot(reg_spatial) + alpha * self.Wt.T.dot(reg_temporal)
             g = g_data + g_reg
 
-            # np.asarray returns a view, so H_solve and H would share one
-            # buffer and overwrite_a below would destroy both. Copy instead, so
-            # the ownership question has one answer rather than two.
-            H_solve = H.toarray() if issparse(H) else np.array(H, dtype=float)
-            del H
-            # 'H_solve' is the Gauss-Newton normal matrix, so it needs a
-            # symmetric solver. A least-squares method such as 'cgls' would work
-            # on 'H^T H dm = H^T (-g)' instead, squaring the condition number.
-            # overwrite_a=True lets the factorization run in H_solve's own
-            # buffer; nothing reads it after this call.
-            dm = generalized_solver(
-                H_solve,
-                -g,
-                method=str(self.parameters["method"]),
-                maxiter=int(self.parameters.get("solver_maxiter", 300)),
-                tol=float(self.parameters.get("solver_tol", 1e-8)),
-                overwrite_a=True,
-            )
-            del H_solve
+            if block_cholesky:
+                rows = np.cumsum([0] + [int(block.shape[0]) for block in raw])
+                cols = np.arange(self.n_times + 1) * self.n_cells
+                J_blocks = [J[rows[k]:rows[k + 1], cols[k]:cols[k + 1]]
+                            for k in range(self.n_times)]
+                diagonal, couplings = self._normal_blocks(J_blocks, lam, alpha)
+                del J_blocks
+                dm = block_tridiagonal_cholesky_solve(diagonal, couplings, -g, overwrite=True)
+                del diagonal
+            else:
+                H_data = J.T.dot(self.Wd_sq.dot(J))
+                H = H_data + lam * spatial_gram + alpha * temporal_gram
+                # np.asarray returns a view, so H_solve and H would share one
+                # buffer and overwrite_a below would destroy both. Copy instead,
+                # so the ownership question has one answer rather than two.
+                H_solve = H.toarray() if issparse(H) else np.array(H, dtype=float)
+                del H
+                # 'H_solve' is the Gauss-Newton normal matrix, so it needs a
+                # symmetric solver. A least-squares method such as 'cgls' would
+                # work on 'H^T H dm = H^T (-g)' instead, squaring the condition
+                # number. overwrite_a=True lets the factorization run in
+                # H_solve's own buffer; nothing reads it after this call.
+                dm = generalized_solver(
+                    H_solve,
+                    -g,
+                    method=str(self.parameters["method"]),
+                    maxiter=int(self.parameters.get("solver_maxiter", 300)),
+                    tol=float(self.parameters.get("solver_tol", 1e-8)),
+                    overwrite_a=True,
+                )
+                del H_solve
             dm = self._to_col(dm)
 
             current_obj = phi_d + lam * phi_m + alpha * phi_t
@@ -445,18 +523,18 @@ class TimeLapseSRTInversion(InversionBase):
             # Armijo: f(m + s dm) <= f(m) + c s (dm . g), with dm . g < 0 for a
             # descent step. With the sign reversed, steps that do not lower the
             # objective would pass; see SRTInversion.run.
-            best_m, best_obj = None, current_obj
+            best_m, best_obj, best_pred = None, current_obj, None
 
             for _ in range(int(self.parameters.get("line_search_maxiter", 12))):
                 m_trial = np.clip(self._to_col(m) + step * dm, min_m, max_m).ravel()
-                phi_d_trial, phi_m_trial, phi_t_trial, _ = self._objective_terms(m_trial, m_ref)
+                (phi_d_trial, phi_m_trial, phi_t_trial, _), pred_trial = self._score(m_trial, m_ref)
                 obj_trial = phi_d_trial + lam * phi_m_trial + alpha * phi_t_trial
                 armijo = current_obj + float(self.parameters.get("line_search_c", 1e-4)) * step * directional
                 if obj_trial < best_obj:
-                    best_m, best_obj = m_trial, obj_trial
+                    best_m, best_obj, best_pred = m_trial, obj_trial, pred_trial
 
                 if obj_trial <= armijo and obj_trial < current_obj:
-                    m = m_trial
+                    m, pred_m, raw_at_m = m_trial, pred_trial, None
                     accepted = True
                     break
                 step *= 0.5
@@ -464,13 +542,13 @@ class TimeLapseSRTInversion(InversionBase):
             if not accepted and best_m is not None:
                 # Never step uphill: keep the best trial that lowered the
                 # objective, or stay.
-                m = best_m
+                m, pred_m, raw_at_m = best_m, best_pred, None
             model_moved = True
 
             if lam_rate > 0:
                 lam = max(lam_min, lam * lam_rate)
 
-        pred_final, _ = self._forward_and_jacobian(m)
+        pred_final = pred_m if pred_m is not None else self._forward(m)
         if model_moved:
             # chi2_history is scored before each update, so a run that ends on
             # its iteration cap would otherwise report the model from before
@@ -482,13 +560,11 @@ class TimeLapseSRTInversion(InversionBase):
                 / max(self.t_obs.size, 1))
         final_models = np.exp(-np.reshape(m, (self.n_cells, self.n_times), order="F"))
 
-        all_coverage = []
-        m2d = np.reshape(m, (self.n_cells, self.n_times), order="F")
-        for it, fop in enumerate(self.fops):
-            s_it = np.exp(m2d[:, it])
-            fop.createJacobian(pg.Vector(s_it))
-            J_it = self._jacobian_to_csr(fop.jacobian())
-            all_coverage.append(np.asarray(abs(J_it).sum(axis=0)).ravel())
+        # A run that stopped at the top of an iteration built the Jacobians of
+        # the model it returns already.
+        if raw_at_m is None:
+            _, _, raw_at_m = self._forward_and_jacobian(m, pred=pred_final, with_raw=True)
+        all_coverage = [np.asarray(abs(J_it).sum(axis=0)).ravel() for J_it in raw_at_m]
 
         result = TimeLapseInversionResult()
         result.timesteps = self.measurement_times

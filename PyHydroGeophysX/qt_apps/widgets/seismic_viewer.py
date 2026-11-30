@@ -267,7 +267,11 @@ class SeismicViewer(QWidget):
         self._vb.dragFinished.connect(self._drag_finish)
         self._plot = self._glw.addPlot(viewBox=self._vb)
         self._plot.setLabel("bottom", "Trace")
-        self._plot.setLabel("left", "Time (s)")
+        self._plot.setLabel("left", "Time (ms)")
+        # Ticks in milliseconds (the view itself stays in seconds). Left to scale
+        # itself, the axis wrote "Time (s) (x0.001)" over ticks of 0 to 35.
+        self._plot.getAxis("left").enableAutoSIPrefix(False)
+        self._plot.getAxis("left").setScale(1e3)
         self._plot.invertY(True)
         self._plot.setAspectLocked(False)
 
@@ -315,9 +319,11 @@ class SeismicViewer(QWidget):
             self._suggest_stride(ntraces)
         if self._dt:
             self._time = np.arange(nsamples) * self._dt
-            self._plot.setLabel("left", "Time (s)")
+            self._plot.getAxis("left").setScale(1e3)
+            self._plot.setLabel("left", "Time (ms)")
         else:
             self._time = np.arange(nsamples, dtype=float)
+            self._plot.getAxis("left").setScale(1.0)
             self._plot.setLabel("left", "Sample")
         self._full_max = float(self._time[-1]) if self._time.size else float(nsamples)
         self._configure_tmax_spin()

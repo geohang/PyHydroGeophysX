@@ -14,6 +14,7 @@ import pygimli as pg
 from joblib import Parallel, delayed
 from pygimli.physics import ert
 
+from ..forward._primary_potentials import sharing_primary_potentials
 from .base import TimeLapseInversionResult
 from .ert_inversion import (
     _adtlert_solver_name,
@@ -402,8 +403,8 @@ class WindowedTimeLapseERTInversion:
         self.window_size = window_size
         self.mesh = mesh
         self.requested_engine = str(engine).lower()
-        self.engine = _resolve_ert_engine(self.requested_engine)
         self.log = log or (lambda _message: None)
+        self.engine = _resolve_ert_engine(self.requested_engine, log=self.log)
         self.inversion_params = kwargs
         
         # Validate inputs
@@ -690,7 +691,8 @@ class WindowedTimeLapseERTInversion:
             window_reports=list(inverted.window_reports),
         )
         return result
-    
+
+    @sharing_primary_potentials
     def run(
         self,
         window_parallel: bool = False,

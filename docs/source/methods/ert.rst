@@ -165,10 +165,19 @@ installs:
    pip install "pyhydrogeophysx[geophysics]"
 
 ResIPy is a separate optional install that widens the set of readable
-instrument formats. A differentiable 2.5D backend, selected with
+instrument formats. A differentiable 2.5D and 3D backend, selected with
 ``engine="adtlert"``, runs on the GPU and needs Python 3.11 or newer; it falls
 back to the built-in engine when CUDA is unavailable, and the engine that
 actually ran is reported. See :doc:`/installation` for both.
+
+Over topography ADTLERT forms apparent resistivity with geometric factors of
+its own, so the data's factors must allow for the topography as well. Data
+that carry their own (a ``k`` column from BERT or PyGIMLi's numerical factors)
+are taken as they are and run at full speed. Data whose ``k`` is a flat
+ground's formula, or that have none, get the mesh's factors with a note in the
+log: one forward run on the inversion mesh, done once for a survey's
+electrodes and mesh and then read from disk, so a later run, or the next
+survey of a series, costs nothing.
 
 External engines: E4D, R2 and R3t
 ---------------------------------

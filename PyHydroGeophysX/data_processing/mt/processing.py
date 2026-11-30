@@ -294,6 +294,11 @@ def process_mt(runs: Union[TimeSeriesRun, Sequence[TimeSeriesRun]], *,
     cfg = config or ProcessingConfig()
     if options:
         cfg = replace(cfg, **options)
+    if not 0 <= cfg.overlap < cfg.window_length:
+        # No window would advance (or windows would run backwards), and the
+        # failure below read "the runs are too short for the windows".
+        raise ValueError(f"overlap ({cfg.overlap}) must be 0 or more and below the window length "
+                         f"({cfg.window_length}) samples")
     local_runs, remote_runs = _as_runs(runs), _as_runs(remote)
     if not local_runs:
         raise ValueError("no runs to process")

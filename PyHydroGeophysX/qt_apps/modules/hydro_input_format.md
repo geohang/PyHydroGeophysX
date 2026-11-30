@@ -1,6 +1,27 @@
 # Hydro → Geophysics input format
 
-Select a folder containing these four NumPy arrays (`np.save`):
+## A ParFlow run
+
+Open the folder ParFlow wrote its outputs to: `<run>.out.satur.*.pfb`,
+`<run>.out.porosity.pfb` and, when the run printed it, `<run>.out.mask.pfb`.
+The page converts it once into the project's scratch folder and reads it from
+there; it converts again when the run's files change.
+
+- ParFlow counts layers from the bottom and rows from the south. The page
+  shows layer 0 as the top layer and the northern row at the top of the map.
+- Cell sizes and layer thickness come from the files' header (`dx`, `dy`,
+  `dz`). A run with variable dz needs its `<run>.out.dz_mult.pfb` in the
+  folder too, or every layer is taken as `dz` thick.
+- The ground surface is the top of the grid. A terrain-following model's land
+  surface is not in its outputs, so the section's surface is flat.
+- Water content is saturation times porosity; cells outside the mask are left
+  out.
+- **Time step** counts the saved outputs from 0; the panel lists the ParFlow
+  output numbers they are.
+
+## Arrays
+
+Or select a folder containing these four NumPy arrays (`np.save`):
 
 | File | Shape | Meaning |
 |---|---|---|
@@ -13,7 +34,9 @@ Select a folder containing these four NumPy arrays (`np.save`):
 - Layers run from the surface downward; elevations increase upward.
   Interfaces are `top`, `bot[0]`, `bot[1]`, and so on.
 - Water content and porosity are fractions, not percentages.
-- Horizontal spacing is one unit per cell; profile distances use those units.
+- A cell is 1 m across unless the folder has a `grid.json` with the cell
+  width along a row and along a column in metres, `{"dx": 5.0, "dy": 5.0}`;
+  profile distances are in metres with it.
 - For time-dependent water content, choose the **Time step** in the
   Hydrologic model panel.
 

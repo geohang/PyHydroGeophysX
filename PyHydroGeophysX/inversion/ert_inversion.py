@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, fields
 from functools import lru_cache
 import os
 from pathlib import Path
+import sys
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -15,6 +16,10 @@ from scipy.sparse import diags
 
 from PyHydroGeophysX._internal.utils import noop as _noop_log
 from PyHydroGeophysX._internal.optional_dependencies import BackendUnavailable
+from ..forward._primary_potentials import (
+    SharedPotentialERTModelling,
+    sharing_primary_potentials,
+)
 from ..forward.ert_forward import check_resistivity_model, ertforandjac2, ertforward2
 from ..solvers.linear_solvers import _SPD_METHODS, StackedSystem, generalized_solver
 from .base import InversionBase, InversionResult
@@ -208,7 +213,8 @@ _K_SUSPECTS = (
 
 def validate_geometric_factors(container, mesh, *, rho0: float = 100.0,
                                tolerance: float = 0.05,
-                               log: Callable[[str], None] = _noop_log) -> Dict[str, Any]:
+                               log: Callable[[str], None] = _noop_log,
+                               factors: Optional[np.ndarray] = None) -> Dict[str, Any]:
     """Check ``k`` by forward-modelling a homogeneous half space.
 
     A homogeneous model of resistivity ``rho0`` must return ``rho0`` as the
@@ -224,17 +230,28 @@ def validate_geometric_factors(container, mesh, *, rho0: float = 100.0,
 
     Returns the ratio statistics, an ``ok`` flag, and a ``message`` naming the
     likely cause and the consequence.
+
+    ``factors``, when the factors of the geometry modelled are already known
+    (:func:`_mesh_factors`), stand in for the forward run: a homogeneous
+    model then returns ``rho0 * k / factors``.
     """
     info: Dict[str, Any] = {"checked": False, "ok": True, "message": "",
                             "rho0": float(rho0), "tolerance": float(tolerance)}
     try:
-        fop = ert.ERTModelling()
-        fop.setData(container)
-        fop.setMesh(mesh)
-        response = np.asarray(
-            fop.response(pg.Vector(fop.paraDomain.cellCount(), float(rho0))),
-            dtype=float,
-        )
+        if factors is not None:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                response = float(rho0) * (np.asarray(container["k"], dtype=float)
+                                          / np.asarray(factors, dtype=float))
+        else:
+            # The inversion that follows is on the same electrodes and mesh, so
+            # the primary potentials this solve works out serve it too.
+            fop = SharedPotentialERTModelling()
+            fop.setData(container)
+            fop.setMesh(mesh)
+            response = np.asarray(
+                fop.response(pg.Vector(fop.paraDomain.cellCount(), float(rho0))),
+                dtype=float,
+            )
     except Exception as exc:  # noqa: BLE001 - the check must never break a run
         info["message"] = f"geometric-factor check skipped ({exc})"
         return info
@@ -322,14 +339,15 @@ GEOMETRIC_FACTOR_POLICIES = ("off", "check", "fix")
 
 
 def repair_geometric_factors(container, mesh,
-                             log: Callable[[str], None] = _noop_log) -> Dict[str, Any]:
+                             log: Callable[[str], None] = _noop_log,
+                             factors: Optional[np.ndarray] = None) -> Dict[str, Any]:
     """Recompute k numerically on the inversion mesh and rebuild rhoa from R.
 
     The transfer resistance R = rhoa/k is what the instrument actually measured;
     k and rhoa are both derived from it. So the repair keeps R fixed, takes k
-    from a forward run on the mesh the inversion will use, and rebuilds
-    ``rhoa = R * k``. Numerical factors also carry the topography that the
-    analytic half-space formula cannot.
+    from a forward run on the mesh the inversion will use (or ``factors``, when
+    already known), and rebuilds ``rhoa = R * k``. Numerical factors also carry
+    the topography that the analytic half-space formula cannot.
 
     R has to be recovered with the factors that *formed* rhoa, which is the
     file's own ``k_file`` when the loader kept it, and only otherwise the
@@ -350,7 +368,8 @@ def repair_geometric_factors(container, mesh,
         resistance = rhoa_old / np.where(np.abs(k_source) > 1e-12, k_source, np.nan)
     resistance = np.nan_to_num(resistance, nan=0.0, posinf=0.0, neginf=0.0)
 
-    k_new = np.asarray(
+    k_new = np.array(
+        factors if factors is not None else
         ert.createGeometricFactors(container, numerical=True, mesh=mesh), dtype=float
     )
     container["k"] = k_new
@@ -376,12 +395,19 @@ def repair_geometric_factors(container, mesh,
 
 def ensure_geometric_factors(container, mesh, *, policy: str = "fix",
                              tolerance: float = 0.05, rho0: float = 100.0,
-                             log: Callable[[str], None] = _noop_log) -> Dict[str, Any]:
+                             log: Callable[[str], None] = _noop_log,
+                             factors: Optional[np.ndarray] = None,
+                             factors_from: str = "") -> Dict[str, Any]:
     """Validate k before the data are used, and repair it when asked.
 
     A repair is kept only if it actually makes the check pass; otherwise the
     original factors are restored, because a failed repair is worse than a
     reported problem. Either way the caller is told what happened.
+
+    On a 3-D mesh the factors of the geometry are found once
+    (:func:`_mesh_factors`) and serve the check, the repair and its re-check.
+    ``factors`` (found as ``factors_from`` says) are those factors when the
+    caller has them already, as a time-lapse series does for each survey.
     """
     policy = str(policy).lower()
     if policy not in GEOMETRIC_FACTOR_POLICIES:
@@ -390,14 +416,20 @@ def ensure_geometric_factors(container, mesh, *, policy: str = "fix",
         return {"checked": False, "ok": True, "policy": policy, "repaired": False,
                 "message": "geometric-factor check disabled"}
 
+    how = factors_from or "recomputed numerically on the inversion mesh"
+    if factors is None and int(mesh.dim()) == 3:
+        try:
+            factors, how = _cached_mesh_factors(container, mesh, rho0=rho0)
+        except Exception:  # noqa: BLE001 - the check runs its own forward instead
+            factors = None
     info = validate_geometric_factors(container, mesh, rho0=rho0,
-                                      tolerance=tolerance, log=log)
+                                      tolerance=tolerance, log=log, factors=factors)
     info["policy"] = policy
     info["repaired"] = False
     if info["ok"] or not info.get("checked") or policy == "check":
         return info
 
-    log("  recomputing the geometric factors numerically on the inversion mesh…")
+    log(f"  geometric factors {how}…")
     before = {"k": np.asarray(container["k"], dtype=float).copy(),
               "rhoa": np.asarray(container["rhoa"], dtype=float).copy(),
               "r": np.asarray(container["r"], dtype=float).copy()
@@ -405,14 +437,14 @@ def ensure_geometric_factors(container, mesh, *, policy: str = "fix",
               "k_file": np.asarray(container["k_file"], dtype=float).copy()
               if container.haveData("k_file") else None}
     try:
-        change = repair_geometric_factors(container, mesh, log=log)
+        change = repair_geometric_factors(container, mesh, log=log, factors=factors)
     except Exception as exc:  # noqa: BLE001 - never let the repair break the run
         info["repair_error"] = str(exc)
         info["message"] += f" The repair could not run ({exc})."
         return info
 
     after = validate_geometric_factors(container, mesh, rho0=rho0,
-                                       tolerance=tolerance, log=_noop_log)
+                                       tolerance=tolerance, log=_noop_log, factors=factors)
     if not after.get("ok"):
         container["k"] = before["k"]
         container["rhoa"] = before["rhoa"]
@@ -438,7 +470,7 @@ def ensure_geometric_factors(container, mesh, *, policy: str = "fix",
     info["averted_factor"] = averted
     info["message"] = (
         "Geometric factors disagreed with the geometry being modelled and have been "
-        f"recomputed numerically on the inversion mesh: median k "
+        f"{how}: median k "
         f"{change['k_median_before']:.2f} -> {change['k_median_after']:.2f} "
         f"(x{applied:.3f}), with the apparent resistivities rebuilt from the measured "
         f"transfer resistance (median {change['rhoa_median_before']:.2f} -> "
@@ -449,6 +481,242 @@ def ensure_geometric_factors(container, mesh, *, policy: str = "fix",
     if change["sign_flips"]:
         log(f"  note: {change['sign_flips']} geometric factor(s) changed sign")
     return info
+
+
+def _flat_ground(mesh, container=None) -> bool:
+    """Whether the ground surface of ``mesh`` (its no-flow boundary) is flat,
+    with every electrode of ``container``, if given, on it (3-D meshes)."""
+    up = int(mesh.dim()) - 1
+    nodes = np.asarray(mesh.positions(), dtype=float)
+    tolerance = 1e-6 * max(1.0, float(np.ptp(nodes[:, :up], axis=0).max()))
+    markers = np.asarray(mesh.boundaryMarkers(), dtype=int)
+    surface = np.flatnonzero(markers == pg.core.MARKER_BOUND_HOMOGEN_NEUMANN)
+    if surface.size == 0:
+        return False
+    heights = nodes[[int(node) for face in surface for node in mesh.boundary(int(face)).ids()], up]
+    if np.ptp(heights) > tolerance:
+        return False
+    if container is None:
+        return True
+    elevations = np.array(container.sensorPositions(), dtype=float)[:, up]
+    return bool(np.all(np.abs(elevations - heights.mean()) <= tolerance))
+
+
+def _formed_factors(container) -> np.ndarray:
+    """The factors the apparent resistivities were formed with: the file's own
+    (``k_file``) when the loader kept them, else ``k``."""
+    return np.array(container["k_file" if container.haveData("k_file") else "k"], dtype=float)
+
+
+def _along_line_factors(container) -> np.ndarray:
+    """Half-space factors from the distances along x alone, as an instrument
+    that knows only its electrode spacing forms them for a profile."""
+    from PyHydroGeophysX.data_processing.ert_io import _surface_factors
+
+    along = np.zeros((container.sensorCount(), 3))
+    along[:, 0] = np.asarray(container.sensorPositions(), dtype=float)[:, 0]
+    return _surface_factors(container, along)
+
+
+def _flat_formula(container, tolerance: float = 0.01) -> bool:
+    """Whether the data's factors are a flat ground's formula, or missing.
+
+    They are compared with the half-space formula as the loaders, PyGIMLi and
+    instruments apply it to the electrode positions (on the ground, in 3-D,
+    mirrored at z = 0, along the line): factors that match one of them for
+    most readings know nothing of the topography. Those of a topography-aware
+    code (BERT's, PyGIMLi's numerical ones) match none.
+    """
+    from PyHydroGeophysX.data_processing.ert_io import analytic_geometric_factors
+
+    formed = _formed_factors(container)
+    if np.mean(np.isfinite(formed) & (np.abs(formed) > 1e-12)) < 0.5:
+        return True
+    for formula in (lambda: analytic_geometric_factors(container),
+                    lambda: pg.core.geometricFactors(container, dim=3),
+                    lambda: pg.core.geometricFactors(container, dim=3, forceFlatEarth=True),
+                    lambda: _along_line_factors(container)):
+        try:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                deviation = np.abs(formed / np.asarray(formula(), dtype=float) - 1.0)
+        except Exception:  # noqa: BLE001 - a formula the geometry does not allow
+            continue
+        if np.isfinite(deviation).any() and np.nanmedian(deviation) <= tolerance:
+            return True
+    return False
+
+
+def _adtlert_factor_check(engine: str, policy: str, container, mesh,
+                          log: Callable[[str], None] = _noop_log
+                          ) -> Tuple[str, Optional[np.ndarray], str]:
+    """The k check a run of ``engine`` gets: its policy, and the mesh's
+    factors with how they were found when the check needs them.
+
+    ADTLERT forms apparent resistivity with factors of its own, so over
+    topography the data's must allow for it too: flat-ground factors had
+    scaled a 3-D model by 1.47 on a 2 m hill (chi2 4.6). Data that carry their
+    own topography-aware factors are taken as they are, whatever the policy, at
+    no cost to the run (checking them took 12 s on a 3-D hill). Data whose
+    factors are a flat ground's formula get the mesh's, found once for the
+    survey's electrodes and mesh and then read from disk
+    (:func:`_cached_mesh_factors`), with a note saying so. The other engines
+    use the data's own factors on both sides; their check is unchanged.
+    """
+    policy = str(policy).lower()
+    if engine != "adtlert" or _flat_ground(mesh):
+        return policy, None, ""
+    if not _flat_formula(container):
+        log("  ADTLERT takes these data's own geometric factors, which allow for "
+            "the topography.")
+        return "off", None, ""
+    log("  Note: these data's geometric factors are a flat ground's (or missing), and the "
+        "ground is not flat. ADTLERT needs factors that allow for the topography, so "
+        "the mesh's are used: found once for this survey's electrodes and mesh, then "
+        "kept. Data that carry their own topography-aware k skip this step.")
+    factors, how = _cached_mesh_factors(container, mesh, log=log)
+    return ("fix" if policy == "off" else policy), factors, how
+
+
+#: Where :func:`_cached_mesh_factors` keeps the factors it found, in PyGIMLi's cache.
+_FACTOR_CACHE = "PyHydroGeophysX-geometric-factors"
+
+
+def _cached_mesh_factors(container, mesh, *, rho0: float = 100.0,
+                         log: Callable[[str], None] = _noop_log) -> Tuple[np.ndarray, str]:
+    """:func:`_mesh_factors`, kept on disk under the electrodes, the readings'
+    quadrupoles and the mesh: a survey is solved for once, and a later run of it,
+    or of another survey on the same electrodes and mesh, reads them back."""
+    import hashlib
+    import time
+
+    # Positions to the micrometre: a profile's mesh built again from the same
+    # survey moves its nodes by 1e-13 m.
+    digest = hashlib.sha1(b"mesh-factors-1")
+    for array in (np.round(np.asarray(container.sensorPositions(), dtype=float), 6),
+                  np.column_stack([np.asarray(container[key], dtype=np.int64) for key in "abmn"]),
+                  np.round(np.asarray(mesh.positions(), dtype=float), 6),
+                  np.asarray(mesh.cellMarkers(), dtype=np.int64),
+                  np.asarray(mesh.boundaryMarkers(), dtype=np.int64)):
+        digest.update(np.ascontiguousarray(array).tobytes())
+    path = Path(pg.getCachePath()) / _FACTOR_CACHE / f"{digest.hexdigest()}.npz"
+    try:
+        with np.load(path) as kept:
+            factors, how = np.array(kept["factors"], dtype=float), str(kept["how"])
+        if factors.shape == (int(container.size()),):
+            log(f"  geometric factors {how}, read back from an earlier run on this survey")
+            return factors, how
+    except Exception:  # noqa: BLE001 - not kept yet, or unreadable: found again
+        pass
+    started = time.perf_counter()
+    factors, how = _mesh_factors(container, mesh, rho0=rho0)
+    log(f"  geometric factors {how} in {time.perf_counter() - started:.1f} s, kept for "
+        "the next run on this survey")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(path, factors=factors, how=how)
+    except Exception:  # noqa: BLE001 - a run without the cache is still right
+        pass
+    return factors, how
+
+
+def _mesh_factors(container, mesh, *, rho0: float = 100.0) -> Tuple[np.ndarray, str]:
+    """The geometric factors of a survey on ``mesh``, and how they were found.
+
+    On flat ground they are the analytic half-space factors, with no forward
+    run. Over topography they come from one forward run of a homogeneous
+    ``rho0`` on the mesh, the run the check makes anyway, which the repair and
+    its re-check then reuse. A 3-D mesh as coarse as an inversion's is solved
+    refined (PyGIMLi's H2): on its own prisms the factors were 36 % off (p90)
+    over a 2 m hill, refined 5 %. A profile's mesh is solved as it is, within
+    0.1 % (p90) of the refined answer and five times faster.
+    """
+    if _flat_ground(mesh, container):
+        return (np.array(pg.core.geometricFactors(container, dim=3, forceFlatEarth=True),
+                         dtype=float),
+                "taken as the analytic half-space ones (the ground is flat)")
+    unit = pg.DataContainerERT(container)
+    unit["k"] = pg.Vector(unit.size(), 1.0)
+    fop = ert.ERTModelling()
+    fop.setData(unit)
+    if int(mesh.dim()) == 3:
+        fop.setMesh(mesh)
+        cells = fop.paraDomain.cellCount()
+    else:
+        fop.setMesh(mesh, ignoreRegionManager=True)
+        cells = mesh.cellCount()
+    fop.response(pg.Vector(cells, float(rho0)))
+    # The response is |k U|; the solved potentials give U with its sign, as
+    # PyGIMLi's simulate reads them.
+    potentials = pg.core.DataMap()
+    fop.calculate(potentials)
+    resistance = np.array(potentials.data(unit), dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        factors = float(rho0) / resistance
+    known = np.isfinite(factors) & (factors != 0)
+    factors[~known] = np.asarray(container["k"], dtype=float)[~known]
+    return factors, "recomputed numerically on the inversion mesh"
+
+
+def ensure_series_geometric_factors(containers, mesh, *, engine: str,
+                                    tolerance: float = 0.05,
+                                    log: Callable[[str], None] = _noop_log) -> Dict[str, Any]:
+    """The k check of a time-lapse series, for the engine that needs one.
+
+    Only ADTLERT over topography does (see :func:`_adtlert_factor_check`), and
+    only for surveys whose factors are a flat ground's formula: those that
+    carry their own topography-aware factors are taken as they are. The others
+    are checked against the mesh's factors, found once for each set of
+    quadrupoles and kept on disk (:func:`_cached_mesh_factors`), and one whose
+    own disagree has k and rhoa rebuilt from its transfer resistances
+    (:func:`ensure_geometric_factors`), in place. Returns what was done.
+    """
+    if engine != "adtlert" or not containers or _flat_ground(mesh):
+        return {"checked": False, "surveys": len(containers), "rebuilt": 0}
+    flat = [data for data in containers if _flat_formula(data)]
+    if not flat:
+        log("ADTLERT takes the surveys' own geometric factors, which allow for the "
+            "topography.")
+        return {"checked": False, "surveys": len(containers), "own_factors": len(containers),
+                "rebuilt": 0}
+    log(f"Note: the geometric factors of {len(flat)} of {len(containers)} surveys are a flat "
+        "ground's (or missing), and the ground is not flat. ADTLERT needs factors that "
+        "allow for the topography, so the mesh's are used: found once for these "
+        "electrodes and mesh, then kept. Data that carry their own topography-aware k "
+        "skip this step.")
+    found: Dict[bytes, Tuple[np.ndarray, str]] = {}
+    rebuilt, ratios, unchecked, how = 0, [], 0, ""
+    for data in flat:
+        quads = np.column_stack([np.asarray(data[key], dtype=np.int64) for key in "abmn"])
+        key = quads.tobytes() + np.asarray(data.sensorPositions(), dtype=float).tobytes()
+        if key not in found:
+            found[key] = _cached_mesh_factors(data, mesh, log=log)
+        factors, how = found[key]
+        before = _formed_factors(data)
+        info = ensure_geometric_factors(data, mesh, policy="fix", tolerance=tolerance,
+                                        factors=factors, factors_from=how)
+        if info.get("repaired"):
+            rebuilt += 1
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ratio = np.array(data["k"], dtype=float) / before
+            ratios.append(ratio[np.isfinite(ratio)])
+        elif not info.get("checked"):
+            unchecked += 1
+    # Each reading's k changed by its own factor: over topography the file's
+    # are wrong by a spread, not one scale, so the range is what is reported.
+    ratio = np.concatenate(ratios) if ratios else np.ones(1)
+    report = {"checked": True, "surveys": len(containers),
+              "own_factors": len(containers) - len(flat), "rebuilt": rebuilt,
+              "unchecked": unchecked, "factors": how,
+              "k_ratio_median": float(np.median(ratio)),
+              "k_ratio_range": [float(ratio.min()), float(ratio.max())]}
+    log(f"  geometric factors {how}: "
+        + (f"rebuilt in {rebuilt} of {len(flat)} surveys from their transfer "
+           f"resistances, each reading's k changed by x{ratio.min():.3f} to "
+           f"x{ratio.max():.3f} (median x{np.median(ratio):.3f}), and its apparent "
+           "resistivity with it"
+           if rebuilt else f"those of all {len(flat)} surveys agree with them")
+        + (f"; {unchecked} could not be checked" if unchecked else "") + ".")
+    return report
 
 
 def _gauss_newton_step(system, rhs, method: str, **solver_options):
@@ -824,55 +1092,81 @@ def _enable_adtlert_float64() -> None:
     os.environ["ADTLERT_ENABLE_FLOAT64"] = "1"
 
 
-def _adtlert_cuda_available() -> bool:
-    """Return whether ADTLERT's CUDA path (Torch on an NVIDIA GPU, NVRTC) is usable.
+def _adtlert_unavailable_reason() -> str:
+    """Why ADTLERT's GPU path cannot run in this process, or "" when it can.
 
-    ADTLERT compiles its sensitivity kernel with NVRTC at first use, so an
-    empty kernel is compiled here: an installation without a usable NVRTC
-    falls back before an inversion starts rather than at its first Jacobian.
+    It needs Torch on an NVIDIA GPU, NVRTC and cuDSS. ADTLERT compiles its
+    sensitivity kernel with NVRTC at first use, so an empty kernel is compiled
+    here: an installation without a usable NVRTC falls back before an
+    inversion starts rather than at its first Jacobian. It also needs this
+    process to hold one OpenMP runtime only (``_internal.openmp``), which is
+    checked before Torch is imported and again after.
+
+    macOS is turned away before Torch is imported: it has no CUDA, and there
+    Torch's own OpenMP runtime can abort a process that already holds
+    conda-forge's.
+
+    pandas is loaded first. The ERT readers load it right after this check, and
+    its pyarrow then took 5.3 s to load once torch was in the process, against
+    0.03 s before it (pyarrow 24, torch 2.11, Windows): 5 s of every run. A
+    pandas that does not load is left for the readers to report.
     """
+    from PyHydroGeophysX._internal.openmp import openmp_conflict
+
+    if sys.platform == "darwin":
+        return "ADTLERT needs an NVIDIA GPU with CUDA, which macOS does not have"
+    conflict = openmp_conflict()
+    if conflict:
+        return conflict
     _enable_adtlert_float64()
+    try:
+        import pandas  # noqa: F401
+    except Exception:  # noqa: BLE001 - only loaded early for speed
+        pass
     try:
         import adtlert  # noqa: F401
         import torch
         from cuda.core import Program
-
-        if not torch.cuda.is_available():
-            return False
+    except Exception as exc:  # noqa: BLE001 - the original ERT engine is the fallback
+        return f"ADTLERT or Torch could not be loaded ({type(exc).__name__}: {exc})"
+    if not torch.cuda.is_available():
+        return "Torch sees no CUDA GPU"
+    try:
         Program('extern "C" __global__ void probe() {}', "c++").compile("ptx")
-        return True
-    except Exception:  # noqa: BLE001 - the original ERT engine is the fallback
-        return False
+    except Exception as exc:  # noqa: BLE001
+        return f"NVRTC could not compile a CUDA kernel ({type(exc).__name__}: {exc})"
+    try:
+        from nvmath.sparse.advanced import DirectSolver  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        return f"cuDSS could not be loaded ({type(exc).__name__}: {exc})"
+    return openmp_conflict()
 
 
 def _adtlert_cudss_available() -> bool:
-    """Return whether the cuDSS GPU forward solver is importable and usable."""
-    if not _adtlert_cuda_available():
-        return False
-    try:
-        from nvmath.sparse.advanced import DirectSolver  # noqa: F401
-    except Exception:  # noqa: BLE001 - the original ERT engine is the fallback
-        return False
-    return True
+    """Return whether ADTLERT's GPU path, with the cuDSS forward solver, is usable."""
+    return not _adtlert_unavailable_reason()
 
 
 def _require_adtlert_gpu() -> None:
-    if not _adtlert_cudss_available():
+    reason = _adtlert_unavailable_reason()
+    if reason:
         raise BackendUnavailable(
-            "ADTLERT requires a CUDA GPU with cuDSS. Install "
-            "`pyhydrogeophysx[adtlert]` or use engine='pyhydro'."
+            f"ADTLERT cannot run here: {reason}. It needs a CUDA GPU with cuDSS "
+            "(`pyhydrogeophysx[adtlert]`); engine='pyhydro' runs without one."
         )
 
 
 def _resolve_ert_engine(name: str, *, log=_noop_log) -> str:
-    """Use ADTLERT only with CUDA and cuDSS; otherwise retain PyHydro ERT."""
+    """Use ADTLERT only where it can run; otherwise retain PyHydro ERT, saying why."""
     requested = str(name).lower()
-    if requested == "adtlert" and not _adtlert_cudss_available():
-        log(
-            "ADTLERT CUDA 12/cuDSS is unavailable; falling back to the "
-            "original PyHydro ERT engine."
-        )
-        return "pyhydro"
+    if requested == "adtlert":
+        reason = _adtlert_unavailable_reason()
+        if reason:
+            log(
+                f"ADTLERT cannot run here ({reason}); falling back to the "
+                "original PyHydro ERT engine."
+            )
+            return "pyhydro"
     return requested
 
 
@@ -961,6 +1255,7 @@ def _build_adtlert_forward(container, mesh, *, log=_noop_log, field_cache_entrie
         forward.structural_cross_weight = 0.0
     released = _release_adtlert_terrain_setup(getattr(forward, "forward_operator", forward))
     version = str(getattr(adtlert, "__version__", ""))
+    mkl_layer = os.environ.get("MKL_THREADING_LAYER", "")
     log(
         f"  ADTLERT {version or '(unknown version)'}: {'2.5D' if dimension == 2 else '3D'}, "
         f"{mesh.cellCount()} forward cells{split}"
@@ -969,6 +1264,7 @@ def _build_adtlert_forward(container, mesh, *, log=_noop_log, field_cache_entrie
         + ("" if units is None else
            f"; smoothness cut along the zone outlines ({int(units.max()) + 1} parts)")
         + ("; terrain setup meshes released after use" if released else "")
+        + (f"; MKL_THREADING_LAYER={mkl_layer}" if mkl_layer else "")
     )
     return forward, result_mesh, active_ids, version
 
@@ -1051,6 +1347,12 @@ def _narrow_adtlert_assembly(block: int = 16) -> None:
     elements an E4D mesh of 35 644 tetrahedra took more than 7.5 GB, with
     blocks of 16 it takes 2.0 GB. A wider entry takes another level of the
     same sum, which stays deterministic.
+
+    Its index tensors are made 64-bit as well. ADTLERT builds them from NumPy's
+    default integer, which NumPy 1.x makes 32 bits wide on Windows, and the
+    first solve then stops: "index_copy_(): Expected a long tensor for index,
+    but got Int" (adtlert 0.3, NumPy 1.26, a conda environment). With NumPy 2
+    they are 64-bit already and nothing is copied.
     """
     import inspect
 
@@ -1058,12 +1360,22 @@ def _narrow_adtlert_assembly(block: int = 16) -> None:
 
     group_sum = getattr(kernels, "GroupSum", None)
     init = getattr(group_sum, "__init__", None)
-    if (init is None or getattr(init, "narrowed", False)
-            or "block" not in inspect.signature(init).parameters):
+    if init is None or getattr(init, "narrowed", False):
         return
+    takes_block = "block" in inspect.signature(init).parameters
 
     def narrowed(self, groups, count, device, block=block):
-        init(self, groups, count, device, block=block)
+        if takes_block:
+            init(self, groups, count, device, block=block)
+        else:
+            init(self, groups, count, device)
+        target = getattr(self, "_target", None)
+        if hasattr(target, "long"):
+            self._target = target.long()
+        levels = getattr(self, "_levels", None)
+        if isinstance(levels, list):
+            self._levels = [level.long() if hasattr(level, "long") else level
+                            for level in levels]
 
     narrowed.narrowed = True
     group_sum.__init__ = narrowed
@@ -1084,6 +1396,11 @@ def _release_adtlert_terrain_setup(forward) -> bool:
     differently is left alone. The discretization fields stay: the forward
     reads them to choose its precision. Returns whether anything was released.
 
+    By default ADTLERT builds the geometric factors' discretization exactly as
+    the primary potentials' (H2-refined, quadratic), so both need the same
+    unit-conductivity potentials; they are then solved once, not twice
+    (:func:`_same_discretization`), 2.9 s of a 5.9 s setup on the E4D example.
+
     This reaches into ADTLERT's private state, which offers no public way to
     let go of it; ``adtlert>=0.3,<0.4`` is the version it was written against.
     """
@@ -1091,12 +1408,18 @@ def _release_adtlert_terrain_setup(forward) -> bool:
     plans = getattr(getattr(forward, "_solver", None), "_plans", None)
     if not isinstance(cache, dict) or not isinstance(plans, dict):
         return False
+    geometric = getattr(forward, "geometric_discretization", None)
+    shared = _same_discretization(
+        getattr(forward, "primary_potential_discretization", None), geometric)
     released = False
     for field_name, compute, result in _ADTLERT_TERRAIN_SETUP:
         name = getattr(getattr(forward, field_name, None), "name", None)
         if not name or not callable(getattr(forward, compute, None)):
             continue
         getattr(forward, compute)()
+        solved = cache.get(f"{name}_sub_potentials")
+        if shared and field_name == "primary_potential_discretization" and solved is not None:
+            cache.setdefault(f"{geometric.name}_sub_potentials", solved)
         if result not in cache:
             continue
         for key in list(cache):
@@ -1122,6 +1445,30 @@ def _release_adtlert_terrain_setup(forward) -> bool:
         except Exception:  # noqa: BLE001 - no CUDA cache to empty
             pass
     return released
+
+
+#: The arrays ADTLERT keys a discretization's cached unit potentials on
+#: (``ERTForward2p5D._disk_path``), with the matrix pattern: two
+#: discretizations that agree in all of them have the same potentials.
+_DISCRETIZATION_ARRAYS = ("parent_cell_ids", "dof_nodes", "cell_dofs", "boundary_dofs",
+                          "electrode_matrix", "stiffness", "mass", "boundary_mass",
+                          "boundary_geometries")
+
+
+def _same_discretization(first, second) -> bool:
+    """Whether two ADTLERT discretizations are one finite-element space under two names."""
+    if first is None or second is None:
+        return False
+    try:
+        if (bool(first.spd) != bool(second.spd)
+                or tuple(first.pattern.shape) != tuple(second.pattern.shape)):
+            return False
+        pairs = [(getattr(first, name), getattr(second, name)) for name in _DISCRETIZATION_ARRAYS]
+        pairs += [(first.pattern.indptr, second.pattern.indptr),
+                  (first.pattern.indices, second.pattern.indices)]
+        return all(np.array_equal(np.asarray(one), np.asarray(other)) for one, other in pairs)
+    except Exception:  # noqa: BLE001 - another ADTLERT's layout: solve both, as it does
+        return False
 
 
 def _adtlert_spatial_term(name: str, forward):
@@ -1575,6 +1922,7 @@ def _zone_notes(engine: str, prior, holds_fixed: bool = False) -> List[str]:
     return notes
 
 
+@sharing_primary_potentials
 def run_ert_manager_inversion(
     data_path: str | Path,
     output_dir: str | Path,
@@ -1654,9 +2002,9 @@ def run_ert_manager_inversion(
     ``engine`` selects the solver: ``"pyhydro"`` for the in-house Gauss-Newton
     inversion (``ERTInversion``), ``"pygimli"`` for ``ert.ERTManager``, or
     ``"adtlert"`` for the optional differentiable ADTLERT backend when a CUDA
-    GPU, cuDSS and NVRTC are available: 2.5D on a profile mesh, 3D on a
-    tetrahedral mesh (``mesh_file``). Without them, ``"adtlert"`` falls back
-    to ``"pyhydro"``.
+    GPU, cuDSS and NVRTC are available: 2.5D on a profile mesh, 3D on a 3-D
+    survey's generated mesh (its prisms split into tetrahedra) or an imported
+    one (``mesh_file``). Without them, ``"adtlert"`` falls back to ``"pyhydro"``.
 
     ADTLERT matches the published real-data branch: fast normal sensitivity,
     no Robin-boundary derivative, line search, a maximum log step of one, and
@@ -1764,9 +2112,12 @@ def run_ert_manager_inversion(
     # geometry being modelled, and repair them if they do not. A uniform error
     # here rescales the whole section and leaves chi2 untouched, so it has to be
     # settled up front rather than inferred from the result.
+    check_policy, check_factors, check_how = _adtlert_factor_check(
+        engine, geometric_factor_policy, data, inversion_mesh, log=log)
     geometry_info = ensure_geometric_factors(
-        data, inversion_mesh, policy=geometric_factor_policy,
-        tolerance=geometric_factor_tolerance, log=log,
+        data, inversion_mesh,
+        policy=check_policy, tolerance=geometric_factor_tolerance, log=log,
+        factors=check_factors, factors_from=check_how,
     )
 
     engine_options: Dict[str, Any] = {}
@@ -2196,7 +2547,7 @@ class ERTInversion(InversionBase):
                   standard deviation of ln(resistivity) at the final model
                   (``result.model_log_std``; default False). Costs one dense
                   n x n factorisation; skipped, with a note in ``result.meta``,
-                  above ``posterior_max_cells`` (default 6000).
+                  above ``posterior_max_cells`` (default 12000).
                 - use_gpu: Whether to use GPU acceleration (requires CuPy)
                 - parallel: Whether to use parallel CPU computation
                 - n_jobs: Number of parallel jobs (-1 for all cores)
@@ -2303,7 +2654,7 @@ class ERTInversion(InversionBase):
             self.mesh = ert_manager.createMesh(data=self.data, **settings)
 
         # Initialize forward operator
-        self.fwd_operator = ert.ERTModelling()
+        self.fwd_operator = SharedPotentialERTModelling()
         self.fwd_operator.setData(self.data)
         self.fwd_operator.setMesh(self.mesh)
         

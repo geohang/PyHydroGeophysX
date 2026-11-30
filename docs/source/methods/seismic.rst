@@ -125,4 +125,7 @@ Reading SEG-2 field records needs ObsPy. Travel times are first arrivals. The
 package can pick them automatically (``data_processing.seismic.pick_and_correct``,
 the studio's Auto-pick and AQUAH's first-break step), but an automatic pick is a
 starting point: review every shot before inverting, as the studio's per-shot
-review does.
+review does. Close to the shot the first arrival is weak beside the surface wave,
+and a threshold pick can land on the stronger phase behind it; such a pick is
+moved back to the onset its trace's AIC (Maeda, 1985) finds when the envelope has
+grown tenfold or more since then (``late_phase_rise``), and the review flags it.

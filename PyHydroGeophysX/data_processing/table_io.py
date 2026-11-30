@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
-from typing import Any, Iterable, Optional, Sequence, Tuple, Union
+from typing import Any, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -19,6 +20,7 @@ __all__ = [
     "npy_shape",
     "read_electrode_positions",
     "read_electrode_table",
+    "read_table",
     "table_header",
     "save_npy_atomic",
     "write_csv",
@@ -83,33 +85,204 @@ def save_npy_atomic(path: PathLike, array: Any) -> Path:
     return target
 
 
-def _load_text_matrix(path: Path) -> np.ndarray:
-    """Read numeric tables with an optional header, without dropping columns."""
+# ---------------------------------------------------------------------------
+# Text tables: encoding, delimiter, preamble and decimal commas
+# ---------------------------------------------------------------------------
+
+def _read_text(path: Path) -> str:
+    """A text file's contents: UTF-8 (a byte-order mark dropped), else Latin-1.
+
+    Instrument exports write a degree or micro sign in Latin-1, which UTF-8 refuses.
+    """
+    raw = Path(path).read_bytes()
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
+
+
+def _sniff_delimiter(text: str, default: Optional[str] = ",") -> Optional[str]:
+    """The delimiter that splits the first lines of a table into the same number of fields.
+
+    Comma, semicolon, tab or bar; ``default`` when none does (a one-column
+    table, or one split by spaces). When the semicolon splits as many lines as
+    the comma it wins: a comma inside a semicolon table is its decimal mark.
+    """
     import csv
+
+    lines = [line for line in text.splitlines()
+             if line.strip() and not line.lstrip().startswith("#")][:20]
+    best, best_score = default, (0, False, 0)
+    for delimiter in (",", ";", "\t", "|"):
+        try:
+            widths = [len(row) for row in csv.reader(lines, delimiter=delimiter)]
+        except csv.Error:
+            continue
+        if not widths:
+            continue
+        modal = max(set(widths), key=widths.count)
+        if modal < 2:
+            continue
+        score = (widths.count(modal), delimiter == ";", modal)
+        if score > best_score:
+            best, best_score = delimiter, score
+    return best
+
+
+def _preamble_lines(text: str, delimiter: str) -> int:
+    """How many lines at the top of a file come before its table.
+
+    Instrument exports (a Solinst or Hobo logger file) open with lines of
+    "Serial number:, 1081234" before the header. The table starts at the first
+    line that has as many fields as most lines of the file; the lines before it
+    are skipped when there are two or more of them or the one is a lone title.
+    """
+    import csv
+
+    rows = []                           # (line number, fields) of the filled lines
+    for number, line in enumerate(text.splitlines()):
+        if line.strip() and not line.lstrip().startswith("#"):
+            try:
+                rows.append((number, len(next(csv.reader([line], delimiter=delimiter)))))
+            except (csv.Error, StopIteration):
+                continue
+        if len(rows) >= 200:
+            break
+    if not rows:
+        return 0
+    widths = [width for _number, width in rows]
+    modal = max(set(widths), key=widths.count)
+    first = next(index for index, width in enumerate(widths) if width == modal)
+    if first >= 2 or (first == 1 and widths[0] == 1):
+        return rows[first][0]
+    return 0
+
+
+#: A whole number, or one written with a decimal comma (and dots between thousands).
+_DECIMAL_COMMA = re.compile(r"^[+-]?(\d+|\d{1,3}(\.\d{3})+),\d+$|^[+-]?\d+$")
+
+
+def _decimal_commas(frame: Any) -> Any:
+    """Text columns of numbers written ``617700,5`` (or ``617.700,5``) as numbers.
+
+    Only called for a file whose delimiter is not the comma, where a comma inside a
+    value can only be the decimal mark. A column converts when every filled cell
+    is such a number; one with a stray word stays as text, and the reader that
+    needs numbers reports the cells it cannot read.
+    """
+    import pandas as pd
+
+    for column in frame.columns:
+        # pandas 3 reads text as its ``str`` dtype, earlier versions as object.
+        dtype = frame[column].dtype
+        if dtype != object and not pd.api.types.is_string_dtype(dtype):
+            continue
+        cells = frame[column].dropna().astype(str).str.strip()
+        cells = cells[cells != ""]
+        if cells.empty or not cells.map(lambda cell: bool(_DECIMAL_COMMA.match(cell))).all():
+            continue
+        if not cells.str.contains(",").any():
+            continue
+        frame[column] = pd.to_numeric(
+            frame[column].astype(str).str.strip().str.replace(".", "", regex=False)
+            .str.replace(",", ".", regex=False), errors="coerce")
+    return frame
+
+
+def _decimal_number(cell: str) -> float:
+    """One cell of a table whose delimiter is not the comma: ``617.700,5`` is 617700.5.
+
+    NumPy 1.x's ``loadtxt`` hands converters bytes, NumPy 2 hands them text.
+    """
+    if isinstance(cell, bytes):
+        cell = cell.decode("latin-1")
+    cell = cell.strip()
+    if "," in cell and _DECIMAL_COMMA.match(cell):
+        cell = cell.replace(".", "").replace(",", ".")
+    return float(cell)
+
+
+def read_table(source: Any, sheet: Any = 0):
+    """A pandas DataFrame from a CSV/TXT or XLSX/XLS path, or a DataFrame.
+
+    The delimiter (comma, semicolon, tab or bar) is sniffed; a file that is not
+    UTF-8 is read as Latin-1 (instrument exports with a degree sign); numbers
+    written with a decimal comma are read in a file whose delimiter is not the
+    comma. An empty file raises a ValueError saying so.
+    """
     import io
 
-    lines = [line for line in path.read_text(encoding="utf-8-sig").splitlines()
+    import pandas as pd
+
+    if isinstance(source, pd.DataFrame):
+        return source.copy()
+    path = Path(source)
+    if path.suffix.lower() in (".xlsx", ".xlsm", ".xls"):
+        return pd.read_excel(path, sheet_name=sheet)
+    text = _read_text(path)
+    if not any(line.strip() and not line.lstrip().startswith("#") for line in text.splitlines()):
+        raise ValueError(f"{path.name} is empty: it has no header row.")
+    delimiter = _sniff_delimiter(text)
+    try:
+        frame = pd.read_csv(io.StringIO(text), sep=delimiter, comment="#",
+                            skipinitialspace=True, skiprows=_preamble_lines(text, delimiter))
+    except (pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+        raise ValueError(f"{path.name} could not be read as a table: {exc}") from exc
+    return _decimal_commas(frame) if delimiter != "," else frame
+
+
+def _number_lines(path: Path) -> Tuple[List[str], Optional[str], Optional[List[str]]]:
+    """``(lines, delimiter, header)`` of a numeric text table.
+
+    ``lines`` are its filled, uncommented lines after the header; ``delimiter``
+    is the one :func:`_sniff_delimiter` finds, ``None`` for whitespace;
+    ``header`` is the first line's fields when every one is a label, else None.
+    """
+    import csv
+
+    text = _read_text(path)
+    lines = [line for line in text.splitlines()
              if line.strip() and not line.lstrip().startswith("#")]
+    delimiter = _sniff_delimiter(text, default=None)
     if not lines:
-        raise ValueError(f"'{path.name}' contains no numeric rows.")
+        return lines, delimiter, None
     first = lines[0].split("#", 1)[0]
-    delimiter = next((sep for sep in (",", ";", "\t") if sep in first), None)
     fields = next(csv.reader([first], delimiter=delimiter)) if delimiter else first.split()
-    def is_number(value):
+    number = _decimal_number if delimiter not in (",", None) else float
+
+    def is_number(value: str) -> bool:
         try:
-            float(value)
+            number(value)
             return True
         except ValueError:
             return False
+
     # A header must consist entirely of labels. A damaged first measurement
     # (one bad cell beside numeric coordinates) must never be silently skipped.
     if fields and not any(is_number(value) for value in fields):
-        lines = lines[1:]
+        return lines[1:], delimiter, [value.strip() for value in fields]
+    return lines, delimiter, None
+
+
+def _load_text_matrix(path: Path) -> np.ndarray:
+    """Read numeric tables with an optional header, without dropping columns.
+
+    Read as :func:`read_table` reads a table: the delimiter sniffed (whitespace
+    when none of its delimiters splits the lines), Latin-1 when the file is not
+    UTF-8, and decimal commas in a table whose delimiter is not the comma.
+    """
+    import io
+
+    lines, delimiter, header = _number_lines(path)
     if not lines:
-        raise ValueError(f"'{path.name}' contains a header but no numeric rows.")
+        raise ValueError(f"'{path.name}' contains a header but no numeric rows." if header
+                         else f"'{path.name}' contains no numeric rows.")
+    # Only a table that has a comma in it pays for parsing cell by cell.
+    decimal = delimiter not in (",", None) and any("," in line for line in lines)
     try:
         return np.loadtxt(io.StringIO("\n".join(lines)), delimiter=delimiter,
-                          quotechar='"', ndmin=2)
+                          quotechar='"', ndmin=2,
+                          converters=_decimal_number if decimal else None)
     except ValueError as exc:
         raise ValueError(f"Could not parse numeric table '{path.name}': {exc}") from exc
 
@@ -158,34 +331,16 @@ def table_header(path: PathLike) -> Optional[list]:
     """The header row of a text table, or None when it has none.
 
     Found the way :func:`load_2d_array` finds it - the first non-comment line,
-    the same delimiter rule, a header only when every field is a label - so each
+    the same delimiter, a header only when every field is a label - so each
     name lines up with the column the table is returned with.
     """
-    import csv
-
     source = Path(path)
     if source.suffix.lower() in {".npy", ".npz"}:
         return None
     try:
-        lines = source.read_text(encoding="utf-8-sig").splitlines()
-    except (OSError, UnicodeDecodeError):
+        return _number_lines(source)[2]
+    except OSError:
         return None
-    first = next((line for line in lines
-                  if line.strip() and not line.lstrip().startswith("#")), "")
-    first = first.split("#", 1)[0]
-    delimiter = next((sep for sep in (",", ";", "\t") if sep in first), None)
-    fields = next(csv.reader([first], delimiter=delimiter)) if delimiter else first.split()
-
-    def is_number(value: str) -> bool:
-        try:
-            float(value)
-            return True
-        except ValueError:
-            return False
-
-    if not fields or any(is_number(value) for value in fields):
-        return None
-    return [value.strip() for value in fields]
 
 
 #: Header words that name an electrode's elevation.

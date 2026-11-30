@@ -338,9 +338,10 @@ def tdem_decays(soundings: Sequence[Mapping[str, Any]], path: Path, *, title: st
         drawn = drawn[(drawn >= 0) & (drawn < x.size)]
         plan.scatter(x[drawn], y[drawn], s=60, facecolors="none",
                      edgecolors=colours[:drawn.size], linewidths=1.4)
+        # Before the length axes: ticklabel_format raises on their feet formatter.
+        plan.ticklabel_format(useOffset=False, style="plain")
         set_length_axis(plan, "x", "Easting", unit=unit)
         set_length_axis(plan, "y", "Northing", unit=unit)
-        plan.ticklabel_format(useOffset=False, style="plain")
         plan.tick_params(axis="x", labelrotation=30)
         plan.set_aspect("equal", adjustable="datalim")
         plan.grid(True, alpha=0.25)

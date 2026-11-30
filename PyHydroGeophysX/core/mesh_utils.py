@@ -1,7 +1,7 @@
 """
 Mesh utilities for geophysical modeling and inversion.
 """
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pygimli as pg
@@ -22,6 +22,7 @@ def create_mesh_from_layers(surface: np.ndarray,
                           area: float = 40, *,
                           bottom_elevation: Optional[float] = None,
                           markers: Optional[List[int]] = None,
+                          region_areas: Sequence[float] = (0.1, 1.0, 2.0),
                           ) -> Tuple[pg.Mesh, np.ndarray, np.ndarray, pg.Mesh]:
     """
     Create mesh from layer boundaries and get cell centers and markers.
@@ -36,7 +37,8 @@ def create_mesh_from_layers(surface: np.ndarray,
         markers: Three integer region markers, from top to bottom (default [2, 3, 2]).
         quality: Mesh quality parameter
         area: Maximum cell area
-        
+        region_areas: Maximum cell area of each region, top to bottom.
+
     Returns:
         tuple: ``(mesh, mesh_centers, markers, geom)``:
 
@@ -76,7 +78,7 @@ def create_mesh_from_layers(surface: np.ndarray,
                              marker=int(region_markers[0]),
                              boundaryMarker=1,
                              interpolate='linear', 
-                             area=0.1)
+                             area=float(region_areas[0]))
     # Only the surface is a free boundary; do not mark the layer's side and
     # interface edges as surface boundaries when closing the polygon.
     for edge in list(layer1.boundaries())[:len(surface) - 1]:
@@ -88,7 +90,7 @@ def create_mesh_from_layers(surface: np.ndarray,
                              marker=int(region_markers[1]),
                              boundaryMarker=1,
                              interpolate='linear', 
-                             area=1)
+                             area=float(region_areas[1]))
     
     # Create bottom boundary
     Gline2 = mt.createPolygon([[surface[0,0], surface[0,1]],
@@ -99,7 +101,7 @@ def create_mesh_from_layers(surface: np.ndarray,
                              marker=int(region_markers[2]),
                              boundaryMarker=1,
                              interpolate='linear', 
-                             area=2)
+                             area=float(region_areas[2]))
     
     # Create bottom layer
     layer2 = mt.createPolygon(np.vstack((line2r,
@@ -107,7 +109,7 @@ def create_mesh_from_layers(surface: np.ndarray,
                                          [line2[-1,0], bottom_elev]])),
                              isClosed=True, 
                              marker=int(region_markers[2]),
-                             area=2, 
+                             area=float(region_areas[2]), 
                              boundaryMarker=1)
     
     # Combine all geometries
@@ -509,10 +511,12 @@ class MeshCreator:
                           layers: List[np.ndarray],
                           bottom_depth: Optional[float] = None,
                           markers: List[int] = None, *,
-                          bottom_elevation: Optional[float] = None) -> Tuple[pg.Mesh, pg.Mesh]:
+                          bottom_elevation: Optional[float] = None,
+                          region_areas: Sequence[float] = (0.1, 1.0, 2.0),
+                          ) -> Tuple[pg.Mesh, pg.Mesh]:
         """
         Create a mesh from surface and layer boundaries.
-        
+
         Args:
             surface: Surface coordinates [[x,z],...]
             layers: Exactly two arrays of layer-boundary coordinates, in the
@@ -521,7 +525,8 @@ class MeshCreator:
             bottom_elevation: Absolute bottom elevation, default 30.0. Supply only
                 one of bottom_depth and bottom_elevation.
             markers: Three integer region markers, top to bottom (default [2, 3, 2]).
-            
+            region_areas: Maximum cell area of each region, top to bottom.
+
         Returns:
             Tuple of (PyGIMLi mesh, geometry).
         """
@@ -534,6 +539,7 @@ class MeshCreator:
                 surface, layers[0], layers[1],
                 bottom_depth, self.quality, self.area,
                 bottom_elevation=bottom_elevation, markers=markers,
+                region_areas=region_areas,
             )
             return mesh,geom
         else:

@@ -161,7 +161,8 @@ def _module_title(module_key: str) -> str:
             return str(spec[2])
     except Exception:  # noqa: BLE001 - a label must never break the viewer
         pass
-    return str(module_key).replace("_", " ").title() or "Other"
+    words = [_WORD_FORMS.get(word, word.title()) for word in str(module_key).split("_") if word]
+    return " ".join(words) or "Other"
 
 
 def _group_key(module_key: str) -> str:
@@ -174,12 +175,108 @@ def _group_key(module_key: str) -> str:
         return str(module_key)
 
 
+#: What each run the studio starts is called in the run list, by workflow id:
+#: the page's own name for it, not the id's tail ("Run", "Build", "Ert To Wc").
+_OPERATION_TITLES = {
+    "ert.single_inversion": "Single inversion",
+    "ert.timelapse_inversion": "Time-lapse inversion",
+    "ert3d.forward": "3D ERT forward model",
+    "em.inversion": "Sounding inversion",
+    "em.line_inversion": "Line inversion",
+    "geo_hydrology.ert_to_wc": "ERT to Water Content",
+    "gravmag.process": "Processing",
+    "gravmag.forward_bodies": "Forward model",
+    "gravmag.invert": "Inversion",
+    "hydro_geophysics.forward": "Hydro to Geophysics forward model",
+    "joint_inversion.run": "Joint inversion",
+    "mesh3d.build": "3D Mesh",
+    "mt.process": "Processing",
+    "mt.invert_1d": "1-D inversion",
+    "mt.invert_profile": "Profile inversion",
+    "seismic.srt_inversion": "Travel-time inversion",
+    "seismic3d.build": "Seismic to Structure",
+    "unified": "Workflow",
+}
+
+#: Words a run id spells in lower case that are written otherwise.
+_WORD_FORMS = {"ert": "ERT", "srt": "SRT", "em": "EM", "mt": "MT", "gpr": "GPR", "wc": "Water Content",
+               "3d": "3D", "2d": "2D", "1d": "1-D", "tdem": "TDEM", "fdem": "FDEM"}
+
+
 def _operation_title(record_workflow: str, record_operation: str) -> str:
-    """Turn ``ert.timelapse_inversion`` into ``Timelapse Inversion``."""
+    """Name a run's operation: ``geo_hydrology.ert_to_wc`` is ``ERT to Water Content``."""
     raw = str(record_workflow or record_operation or "").strip()
     if not raw:
         return "Other"
-    return raw.rpartition(".")[2].replace("_", " ").title() or raw
+    known = _OPERATION_TITLES.get(raw) or _OPERATION_TITLES.get(str(record_operation or "").strip())
+    if known:
+        return known
+    words = [_WORD_FORMS.get(word, word) for word in raw.rpartition(".")[2].split("_") if word]
+    text = " ".join(words)
+    return (text[:1].upper() + text[1:]) if text else raw
+
+
+def _flat_metrics(metrics: Dict[str, Any]) -> Dict[str, Any]:
+    """One value per metric: a per-method dict (a joint run's ``chi2``) becomes
+    one entry per method, ``chi2 (FDEM)``, ``chi2 (TDEM)``."""
+    flat: Dict[str, Any] = {}
+    for key, value in (metrics or {}).items():
+        if isinstance(value, dict):
+            for name, item in value.items():
+                flat[f"{key} ({name})"] = item
+        else:
+            flat[key] = value
+    return flat
+
+
+def _quality_metrics(metrics: Dict[str, Any]) -> Dict[str, Any]:
+    """The metrics as the quality panel reads them: single numbers.
+
+    A joint run keeps one value per method in a dict. The panel gets the worst
+    χ² (the fit is as good as its worst method) with each method's in a note.
+    """
+    shown = dict(metrics or {})
+    for key in ("rrms", "iterations", "n_data", "lambda"):
+        if isinstance(shown.get(key), dict):
+            shown.pop(key)              # listed per method in the table
+    chi2 = shown.get("chi2")
+    if isinstance(chi2, dict):
+        values = {}
+        for name, value in chi2.items():
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if number == number:
+                values[str(name)] = number
+        if values:
+            shown["chi2"] = max(values.values())
+            if len(values) > 1:
+                shown["chi2_label"] = "Worst χ²"
+                shown["note"] = "χ² by method: " + ", ".join(
+                    f"{name} {value:.2f}" for name, value in values.items())
+        else:
+            shown["chi2"] = None
+    return shown
+
+
+def _no_fit_note(record: "RunRecord") -> str:
+    """Why a run has no data fit to chart, or "" when it is one that should have.
+
+    The panel's own wording for a run without a χ² is "inversion finished", which
+    is wrong for a forward model or a mesh build.
+    """
+    flat = _flat_metrics(record.metrics)
+    if any(key.partition(" (")[0] in ("chi2", "mean_chi2", "rrms") for key in flat):
+        return ""
+    ids = f"{record.workflow_id} {record.operation_id}".lower()
+    if "forward" in ids:
+        return ("This run is a forward model: it computes the data a model would give, "
+                "so there is no data fit (χ²) or convergence curve to show.")
+    if "invert" in ids or "inversion" in ids:
+        return ""                       # an inversion that reported none says so
+    return ("This run did not fit data, so there is no χ² or convergence curve to show. "
+            "Its numbers, if any, are listed above.")
 
 
 def _pretty_kind(kind: str) -> str:
@@ -461,7 +558,11 @@ class ModelViewerModule(BaseModule):
         self._metrics = QTableWidget(0, 4)
         self._metrics.setHorizontalHeaderLabels(["Metric", "Run A", "Run B", "Difference"])
         self._quality = self._build_quality_view()
+        self._quality_note = QLabel("")
+        self._quality_note.setWordWrap(True)
+        self._quality_note.setVisible(False)
         metrics_layout.addWidget(self._metrics)
+        metrics_layout.addWidget(self._quality_note)
         metrics_layout.addWidget(self._quality, stretch=1)
         self._visual_page = QWidget()
         visual_layout = QVBoxLayout(self._visual_page)
@@ -495,6 +596,11 @@ class ModelViewerModule(BaseModule):
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 3)
+        # The run list used to open narrower than its own group names ("ERT to
+        # Water Content") and clipped them; it starts at a third of the page and
+        # cannot be dragged narrower than the names need.
+        left.setMinimumWidth(260)
+        splitter.setSizes([400, 800])
         root.addWidget(splitter, stretch=1)
         self.use_current_store()
         from PyHydroGeophysX.agents import assistants
@@ -720,6 +826,8 @@ class ModelViewerModule(BaseModule):
         self._open_run.setEnabled(False)
         self._overview.setHtml("")
         self._metrics.setRowCount(0)
+        self._quality_note.setVisible(False)
+        self._quality.setVisible(True)
         self._files.setRowCount(0)
         self._artifact.clear()
         self._current_artifacts = []
@@ -1078,13 +1186,14 @@ class ModelViewerModule(BaseModule):
             )
         parts.append("</table>")
 
+        flat = _flat_metrics(record.metrics)
         headline = [
-            (key, record.metrics[key])
-            for key in _HEADLINE_METRICS if key in record.metrics
+            (key, flat[key]) for name in _HEADLINE_METRICS for key in flat
+            if key == name or key.startswith(f"{name} (")
         ]
+        listed = {key for key, _value in headline}
         headline += [
-            (key, value) for key, value in sorted(record.metrics.items())
-            if key not in _HEADLINE_METRICS
+            (key, value) for key, value in sorted(flat.items()) if key not in listed
         ][:6]
         if headline:
             parts.append("<p><b>Metrics</b></p><table cellspacing='0' cellpadding='3'>")
@@ -1117,22 +1226,31 @@ class ModelViewerModule(BaseModule):
         self._overview.setHtml("".join(parts))
 
     def _show_metrics(self, records: List[RunRecord]) -> None:
-        keys = sorted({key for record in records for key in record.metrics})
+        flat = [_flat_metrics(record.metrics) for record in records]
+        keys = sorted({key for metrics in flat for key in metrics})
         self._metrics.setRowCount(len(keys))
         for row, key in enumerate(keys):
-            a = records[0].metrics.get(key) if records else None
-            b = records[1].metrics.get(key) if len(records) > 1 else None
+            a = flat[0].get(key) if flat else None
+            b = flat[1].get(key) if len(flat) > 1 else None
             diff = ""
             if isinstance(a, (int, float)) and isinstance(b, (int, float)):
                 diff = f"{float(b) - float(a):.6g}"
             for col, value in enumerate((key, a, b, diff)):
                 self._metrics.setItem(row, col, QTableWidgetItem("" if value is None else str(value)))
         first = records[0] if records else None
+        # A run that fits no data (a forward model, a mesh build) gets a line
+        # saying so, not the panel's "inversion finished, no chi-square reported".
+        note = _no_fit_note(first) if first is not None else ""
+        self._quality_note.setText(note)
+        self._quality_note.setVisible(bool(note))
         if not self._quality_ok:
+            return
+        self._quality.setVisible(not note)
+        if note:
             return
         try:
             if first is not None:
-                self._quality.show_quality(first.metrics)
+                self._quality.show_quality(_quality_metrics(first.metrics))
             else:
                 self._quality.clear()
         except Exception as exc:  # noqa: BLE001 - a chart must not hide the run
@@ -1790,6 +1908,7 @@ class ModelViewerModule(BaseModule):
             return
         self.log(f"Saved '{_run_title(record)}' to {self._store.root}", "success")
         self.refresh()
+        self._runs_changed()
 
     def _save_current_run_named(self) -> None:
         """Save to Project: confirm or change the run's name, then save it.
@@ -1816,6 +1935,7 @@ class ModelViewerModule(BaseModule):
                 self._current.run_id, label=self._label.text(), notes=self._notes.toPlainText()
             )
             self.refresh()
+            self._runs_changed()    # the status bar lists unsaved runs by name
         except Exception as exc:
             QMessageBox.warning(self, "Save metadata", str(exc))
 
@@ -1856,6 +1976,16 @@ class ModelViewerModule(BaseModule):
         self._current = None
         self._size_cache.pop(record_id, None)
         self.refresh()
+        self._runs_changed()
+
+    def _runs_changed(self) -> None:
+        """Tell the window the unsaved runs changed: its status bar counts them.
+
+        Saving or discarding a run here goes to the store directly, not through
+        the state, so the "● N unsaved runs" label has to be told.
+        """
+        if callable(getattr(self.state, "on_runs_changed", None)):
+            self.state.on_runs_changed()
 
 
     # -- agent command interface ----------------------------------------------
@@ -1873,8 +2003,10 @@ class ModelViewerModule(BaseModule):
                 {"name": "list_runs",
                  "args": {"status": "str (optional)", "search": "str (optional)",
                           "limit": "int (default 30)"},
-                 "desc": "Runs, newest first: id, label, module, operation, status, when, unsaved."},
-                {"name": "select_run", "args": {"run": "id or label", "compare": "id or label (optional)"},
+                 "desc": ("Runs, newest first: run_id, label, module, operation, status, "
+                          "when, took, unsaved, folder.")},
+                {"name": "select_run", "args": {"run": "run_id or label",
+                                                "compare": "run_id or label (optional)"},
                  "desc": ("Select a run to show its overview, metrics and results; with "
                           "'compare', two runs side by side in Metrics.")},
                 {"name": "get_overview", "args": {"max_chars": "int (default 4000)"},

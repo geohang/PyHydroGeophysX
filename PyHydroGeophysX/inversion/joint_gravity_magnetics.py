@@ -333,8 +333,14 @@ class JointGravityMagneticsInversion:
                     + self.gravity_noise_floor)
         mag_std = (self.magnetics_relative_error * np.abs(mag["value"])
                    + self.magnetics_noise_floor)
+        # The data are positive down and SimPEG's gz may point up: it recovered
+        # a light body for the example's dense one (simpeg_gz_down_sign).
+        from PyHydroGeophysX.inversion.gravmag import simpeg_gz_down_sign
+
+        grav_sign = simpeg_gz_down_sign()
         grav_misfit = data_misfit.L2DataMisfit(
-            data=data.Data(grav_survey, dobs=grav["value"], standard_deviation=grav_std),
+            data=data.Data(grav_survey, dobs=grav_sign * grav["value"],
+                           standard_deviation=grav_std),
             simulation=grav_sim,
         )
         mag_misfit = data_misfit.L2DataMisfit(
@@ -392,7 +398,7 @@ class JointGravityMagneticsInversion:
         finally:
             np.random.set_state(random_state)
         density, susceptibility = (np.asarray(item, dtype=float) for item in wires * recovered)
-        predicted_gravity = np.asarray(grav_sim.dpred(recovered), dtype=float)
+        predicted_gravity = grav_sign * np.asarray(grav_sim.dpred(recovered), dtype=float)
         predicted_magnetics = np.asarray(mag_sim.dpred(recovered), dtype=float)
         chi2_gravity = float(grav_misfit(recovered)) / grav["value"].size
         chi2_magnetics = float(mag_misfit(recovered)) / mag["value"].size

@@ -7,7 +7,7 @@ for applications such as 3D ERT forward modeling and inversion.
 
 import os
 import subprocess
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -1113,17 +1113,16 @@ class Mesh3DCreator:
                 mesh2d, boundary=boundary_depth, isSubSurface=False, marker=1
             )
         
-        # Create z-discretization vector
-        # Fine resolution in electrode region, coarse in boundary
-        z_top_layers = np.arange(0, para_depth * 0.2, dz_coarse)
-        z_mid_layers = np.arange(z_top_layers[-1] if len(z_top_layers) > 0 else 0, 
-                                  para_depth, dz_fine)
-        z_bot_layers = np.arange(z_mid_layers[-1] if len(z_mid_layers) > 0 else para_depth, 
-                                  para_depth + boundary_depth + 0.1, dz_coarse)
-        
+        # Create z-discretization vector: fine layers from the ground, where the
+        # electrodes are, to the parameter depth, coarse ones below it. The top
+        # fifth of the depth used to be coarse, so a 2 m array sat on one 2 m
+        # layer and its Wenner readings over a 2 m layer came out 13 % low.
+        z_fine_layers = np.arange(0.0, para_depth, dz_fine)
+        z_bot_layers = np.arange(z_fine_layers[-1] if len(z_fine_layers) > 0 else para_depth,
+                                 para_depth + boundary_depth + 0.1, dz_coarse)
+
         z_vec_relative = -np.concatenate([
-            z_top_layers,
-            z_mid_layers[1:] if len(z_mid_layers) > 1 else [],
+            z_fine_layers,
             z_bot_layers[1:] if len(z_bot_layers) > 1 else []
         ])
         z_vec_relative = _with_zone_layers(z_vec_relative, zones, topography_func, z_max,
@@ -1521,14 +1520,90 @@ def create_3d_ert_data_container(electrode_positions: pd.DataFrame,
 
     # Create sensor positions array
     sensors = electrode_positions[['x', 'y', 'z']].values
-    
-    # Create data container
-    data = ert.createData(sensors, schemeName=scheme)
-    
+
+    # A scheme is laid along a line, so it is built on each line the
+    # electrodes form (survey_lines) and put together. Built on all of them in
+    # their order, a grid's "Wenner" quadrupoles ran from the end of one row
+    # into the next, with negative geometric factors.
+    lines = survey_lines(sensors)
+    if not lines:
+        data = ert.createData(sensors, schemeName=scheme)
+    else:
+        data = pg.DataContainerERT()
+        for position in sensors:
+            data.createSensor(pg.Pos(*[float(v) for v in position]))
+        rows = []
+        for line in lines:
+            part = ert.createData(sensors[line], schemeName=scheme)
+            index = np.asarray([np.asarray(part[key], dtype=int) for key in "abmn"])
+            rows.append(np.where(index >= 0, line[np.maximum(index, 0)], -1))
+        quads = np.unique(np.hstack(rows).T, axis=0)
+        data.resize(len(quads))
+        for column, key in enumerate("abmn"):
+            data.set(key, pg.Vector(quads[:, column].astype(float)))
+        data.set("valid", pg.Vector(np.ones(len(quads))))
+
     # Calculate 3D geometric factors
     data['k'] = ert.geometricFactors(data, dim=dimension)
-    
+
     return data
+
+
+def survey_lines(positions: Any, min_count: int = 4) -> List[np.ndarray]:
+    """The lines the electrodes form, as arrays of their indices in order.
+
+    The electrodes are walked in the order given: a line goes on while each
+    step keeps the direction and, within a half, the length of its first
+    one - the rows of a surface grid, a profile, each borehole of a
+    crosshole array. On the surface the direction and length are taken in
+    plan, so a row over a hill stays one line where the ground turns. When
+    the lines are parallel rows of the same count, their columns are lines
+    too, so a grid is surveyed both ways. Lines with fewer than
+    ``min_count`` electrodes are left out; an empty list means the
+    electrodes form no line.
+
+    >>> grid = [(x, y, 0.0) for y in (0.0, 2.0, 4.0) for x in (0.0, 2.0, 4.0, 6.0)]
+    >>> [line.tolist() for line in survey_lines(grid)]
+    [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11]]
+    >>> len(survey_lines([(x, y, 0.0) for y in range(4) for x in range(5)]))
+    9
+    """
+    points = np.asarray(positions, dtype=float).reshape(len(positions), -1)
+    if points.shape[1] == 3:
+        # A step more horizontal than vertical follows the ground: its plan
+        # part. A borehole's steps are vertical and kept whole.
+        horizontal = np.linalg.norm(np.diff(points[:, :2], axis=0), axis=1)
+        steps = np.diff(points, axis=0)
+        steps[horizontal > np.abs(steps[:, 2]), 2] = 0.0
+    else:
+        steps = np.diff(points, axis=0)
+    runs: List[List[int]] = []
+    run = [0] if len(points) else []
+    for index in range(1, len(points)):
+        step = steps[index - 1]
+        if len(run) >= 2:
+            first = steps[run[0]]
+            length, first_length = np.linalg.norm(step), np.linalg.norm(first)
+            same = (first_length > 0 and length > 0
+                    and np.dot(step, first) / (length * first_length) > 0.99
+                    and 0.5 * first_length <= length <= 1.5 * first_length)
+            if not same:
+                runs.append(run)
+                run = []
+        run.append(index)
+    if run:
+        runs.append(run)
+    lines = [np.asarray(run, dtype=int) for run in runs if len(run) >= min_count]
+    if len(lines) == len(runs) and len(lines) >= min_count and len({len(r) for r in runs}) == 1:
+        # Parallel rows of a grid: their columns as cross lines.
+        direction = steps[lines[0][0]]
+        across = points[lines[1][0]] - points[lines[0][0]]
+        if len(across) == 3 and np.linalg.norm(across[:2]) > abs(across[2]):
+            across[2] = 0.0
+        if abs(np.dot(direction, across)) < 0.01 * np.linalg.norm(direction) * np.linalg.norm(across):
+            table = np.vstack(lines)
+            lines += [table[:, column] for column in range(table.shape[1])]
+    return lines
 
 
 # ---------------------------------------------------------------------------

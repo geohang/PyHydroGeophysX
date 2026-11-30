@@ -369,18 +369,32 @@ def _plan_panels(grids: Dict[str, Any], stack: Sequence[np.ndarray], x: Sequence
     y = np.asarray(y, float)
     factor = length_factor(unit)
     count = len(grids["depths"])
-    cols = min(3, count)
-    rows = int(np.ceil(count / cols))
     width = max(x.max() - x.min(), 1.0)
     height = max(y.max() - y.min(), 1.0)
     aspect = min(max(height / width, 0.4), 2.0)
-    size = (panel_size * cols + 1.2, panel_size * aspect * rows + 0.9)
+
+    def figure_size(columns: int) -> tuple:
+        rows = int(np.ceil(count / columns))
+        return (panel_size * columns + 1.2,
+                panel_size * aspect * rows + 0.9 + (0.65 if title else 0.0))
+
+    # As many columns as keep the figure near 1.25 : 1. A survey that is wide for
+    # its height (a single line) would otherwise lay its panels out as a strip
+    # three across, which fits a window as a thin band with the panels tiny in it.
+    cols = min(range(1, min(3, count) + 1),
+               key=lambda c: abs(np.log(figure_size(c)[0] / figure_size(c)[1] / 1.25)))
+    rows = int(np.ceil(count / cols))
+    size = figure_size(cols)
     # About 17 characters an inch at 7 pt.
     footer = textwrap.fill("  ".join(n for n in notes if n), width=int(17 * size[0]))
     lines = footer.count("\n") + 1
     fig = Figure(figsize=(size[0], size[1] + 0.12 * (lines - 1)))
-    fig.set_layout_engine("constrained",
-                          rect=(0, (0.12 * lines + 0.04) / fig.get_figheight(), 1, 1))
+    # Room above the panels for the figure title (0.65 in, in the size above), which
+    # constrained layout does not reserve once a rectangle is given: the title
+    # then ran over the first row's panel titles.
+    fig.set_layout_engine(
+        "constrained", rect=(0, (0.12 * lines + 0.04) / fig.get_figheight(), 1,
+                             1 - (0.65 if title else 0.0) / fig.get_figheight()))
     axes = np.atleast_1d(fig.subplots(rows, cols, squeeze=False)).ravel()
     image = None
     ticks = FuncFormatter(lambda value, _pos: f"{value * factor:,.0f}")
@@ -421,7 +435,7 @@ def _plan_panels(grids: Dict[str, Any], stack: Sequence[np.ndarray], x: Sequence
         secondary(bar)
     fig.text(0.01, 0.004, footer, fontsize=7, ha="left", va="bottom")
     if title:
-        fig.suptitle(title, fontsize=11)
+        fig.suptitle(title, fontsize=11, y=1.0 - 0.06 / fig.get_figheight(), va="top")
     fig.savefig(str(path), dpi=200)
     return str(path)
 

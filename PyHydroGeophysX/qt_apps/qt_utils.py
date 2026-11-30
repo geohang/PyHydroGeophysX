@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import datetime as _dt
+import re
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Sequence
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QGuiApplication
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QValidator
 from PySide6.QtWidgets import (
     QAbstractButton,
     QDoubleSpinBox,
@@ -70,6 +71,28 @@ def make_double_spinbox(
     return widget
 
 
+def set_in_range(widget, value, cast=float, name: str = "", scale: float = 1.0) -> None:
+    """Set a spin box to ``value``, refusing a value it would clip.
+
+    For the assistants' settings: Qt clamps an out-of-range value without a
+    word, so a reply listed as applied a setting that never took (a λ of -5
+    held as 0.001, a 0 m spacing as 0.05 m). ``name`` starts the refusal, for
+    a reply read without the call beside it. ``scale`` takes the caller's unit
+    to the box's (100 for a fraction shown in %), and the refusal gives the
+    range in the caller's unit.
+    """
+    try:
+        number = cast(value) if scale == 1 else cast(float(value) * scale)
+        if not widget.minimum() <= number <= widget.maximum():
+            raise ValueError(f"must be between {widget.minimum() / scale:g} "
+                             f"and {widget.maximum() / scale:g}")
+    except (TypeError, ValueError) as exc:
+        if not name:
+            raise
+        raise ValueError(f"{name}: {exc}") from None
+    widget.setValue(number)
+
+
 class PlainDoubleSpinBox(QDoubleSpinBox):
     """A number box that shows a value as one would write it: 50, 0.05, 100000.
 
@@ -86,6 +109,44 @@ class PlainDoubleSpinBox(QDoubleSpinBox):
             text = "0"
         point = self.locale().decimalPoint()
         return text.replace(".", point) if point and point != "." else text
+
+
+class ScientificDoubleSpinBox(QDoubleSpinBox):
+    """A number box for a value that may lie decades either way: 1.887e-06, 0.05, 3e+04.
+
+    A fixed number of decimals cannot hold such a value: in a box of four,
+    1.9e-6 became its minimum without a word. This one keeps 15 decimals,
+    shows four significant figures, takes typed exponents, and its arrows step
+    by a tenth of a decade.
+    """
+
+    _NUMBER = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?")
+    _PARTIAL = re.compile(r"[+-]?\d*\.?\d*([eE][+-]?\d*)?")
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setDecimals(15)
+
+    def textFromValue(self, value: float) -> str:  # noqa: N802 - Qt override
+        return f"{value:.4g}"
+
+    def valueFromText(self, text: str) -> float:  # noqa: N802 - Qt override
+        try:
+            return float(text.replace(self.suffix(), "").strip())
+        except ValueError:
+            return self.value()
+
+    def validate(self, text: str, pos: int):  # noqa: D102 - Qt override
+        body = text.replace(self.suffix(), "").strip()
+        if self._NUMBER.fullmatch(body):
+            return QValidator.State.Acceptable, text, pos
+        if self._PARTIAL.fullmatch(body):
+            return QValidator.State.Intermediate, text, pos
+        return QValidator.State.Invalid, text, pos
+
+    def stepBy(self, steps: int) -> None:  # noqa: N802 - Qt override
+        value = self.value()
+        self.setValue(value * 10 ** (0.1 * steps) if value > 0 else self.singleStep() * steps)
 
 
 def make_spinbox(value: int, minimum: int, maximum: int, *,
@@ -198,7 +259,7 @@ class ReproduceBar(QWidget):
     """Footer that surfaces the code written after a successful run.
 
     Every module exports four files next to its results: a recipe, a runner
-    that reproduces the run byte for byte, and a walkthrough as both a script
+    that reruns it through the workflow engine, and a walkthrough as both a script
     and a notebook. Nothing told the user any of them existed, so the whole
     reproducible-code path was invisible. The bar stays hidden until a run
     produces a bundle, then offers the two files people actually take away, the
@@ -216,6 +277,9 @@ class ReproduceBar(QWidget):
         layout.setContentsMargins(6, 2, 6, 2)
         self._label = QLabel()
         self._label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        # Wraps rather than holding the page as wide as the whole sentence: unwrapped
+        # it widened the page by ~200 px when a run began and squeezed the side panels.
+        self._label.setWordWrap(True)
         self._script_button = QPushButton("Open .py")
         self._notebook_button = QPushButton("Open .ipynb")
         self._folder_button = QPushButton("Open folder")
@@ -225,7 +289,7 @@ class ReproduceBar(QWidget):
         )
         self._notebook_button.setToolTip("The same walkthrough as a Jupyter notebook.")
         self._folder_button.setToolTip(
-            "Reveal the recipe and the exact-rerun script alongside the walkthrough."
+            "Reveal the recipe and the rerun script alongside the walkthrough."
         )
         self._script_button.clicked.connect(self.open_script)
         self._notebook_button.clicked.connect(self.open_notebook)
@@ -298,7 +362,7 @@ class ReproduceBar(QWidget):
         if self._notebook is not None:
             lines.append(f"Notebook: {self._notebook}")
         if self._script is not None:
-            lines.append(f"Exact rerun: {self._script}")
+            lines.append(f"Rerun as it was: {self._script}")
         if self._recipe is not None:
             lines.append(f"Recipe: {self._recipe}")
         self.setToolTip("\n".join(lines))

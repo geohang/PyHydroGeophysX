@@ -429,28 +429,38 @@ def propagate_first_breaks(
                 dp[trace_pos, :] = score
                 continue
             previous = dp[trace_pos - 1, :]
-            for sample in np.where(np.isfinite(score))[0]:
-                lo_prev = max(0, int(sample) - max_jump)
-                hi_prev = min(n_states, int(sample) + max_jump + 1)
-                previous_window = previous[lo_prev:hi_prev]
-                if not np.isfinite(previous_window).any():
+            candidates = np.flatnonzero(np.isfinite(score))
+            # Every candidate sample at once: row i holds the previous trace's
+            # samples within max_jump of candidates[i], in increasing order
+            # (-inf beyond the trace), so the first maximum of a row is the
+            # previous sample a loop over the window would choose. Rows go a
+            # few thousand at a time, to bound the memory of a wide jump.
+            span = np.arange(-max_jump, max_jump + 1)
+            scale = max(float(max_jump), 1.0)
+            per_chunk = max(1, (1 << 20) // span.size)
+            for first in range(0, candidates.size, per_chunk):
+                rows = candidates[first:first + per_chunk]
+                prev_idx = rows[:, None] + span[None, :]
+                inside = (prev_idx >= 0) & (prev_idx < n_states)
+                values = np.where(inside, previous[np.clip(prev_idx, 0, n_states - 1)], -np.inf)
+                jumps = prev_idx.astype(float) - rows[:, None].astype(float)
+                transition = values - smoothness * (jumps / scale) ** 2
+                best_local = np.argmax(transition, axis=1)
+                windowed = np.isfinite(values).any(axis=1)
+                take = rows[windowed]
+                picked = best_local[windowed]
+                dp[trace_pos, take] = score[take] + transition[windowed, picked]
+                back[trace_pos, take] = take + span[picked]
+                # A window with no finite previous sample looks at them all.
+                for sample in rows[~windowed]:
                     finite_previous = np.where(np.isfinite(previous))[0]
                     if not finite_previous.size:
                         continue
                     jumps = finite_previous.astype(float) - float(sample)
-                    transition = previous[finite_previous] - smoothness * (jumps / max(float(max_jump), 1.0)) ** 2
-                    best_local = int(np.nanargmax(transition))
-                    best_prev = int(finite_previous[best_local])
-                    best_value = float(transition[best_local])
-                else:
-                    prev_samples = np.arange(lo_prev, hi_prev, dtype=float)
-                    jumps = prev_samples - float(sample)
-                    transition = previous_window - smoothness * (jumps / max(float(max_jump), 1.0)) ** 2
-                    best_local = int(np.nanargmax(transition))
-                    best_prev = int(lo_prev + best_local)
-                    best_value = float(transition[best_local])
-                dp[trace_pos, sample] = score[sample] + best_value
-                back[trace_pos, sample] = best_prev
+                    transition_all = previous[finite_previous] - smoothness * (jumps / scale) ** 2
+                    best = int(np.nanargmax(transition_all))
+                    dp[trace_pos, sample] = score[sample] + float(transition_all[best])
+                    back[trace_pos, sample] = int(finite_previous[best])
 
         if not np.isfinite(dp[-1, :]).any():
             return None

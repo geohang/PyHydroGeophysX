@@ -19,11 +19,36 @@ _MGAL = 1.0e5           # m/s^2 -> mGal
 _MU0_4PI = 1.0e-7       # mu0 / 4pi (T*m/A)
 
 
+def _density_contrast(body: Dict[str, Any]) -> float:
+    """A body's density contrast in kg/m^3.
+
+    ``density_contrast`` is in kg/m^3. ``density`` is the key the studio's
+    pages use for a synthetic body, and they give it in g/cc (the unit of the
+    density models they show), so it is converted. ``density_contrast`` wins
+    when a body carries both. With neither the contrast is 300 kg/m^3.
+    """
+    if body.get("density_contrast") is not None:
+        return float(body["density_contrast"])
+    if body.get("density") is not None:
+        gcc = float(body["density"])
+        if abs(gcc) > 25.0:
+            # No rock is 25 g/cc denser than its surroundings: this is kg/m^3.
+            raise ValueError(
+                f"density is in g/cc, and {gcc:g} g/cc is not a rock; "
+                "give a contrast in kg/m^3 as density_contrast instead.")
+        return gcc * 1000.0
+    return 300.0
+
+
 def gravity_sphere(xobs: np.ndarray, yobs: np.ndarray, body: Dict[str, Any]) -> np.ndarray:
-    """Vertical gravity (mGal) of a buried sphere. z positive down, obs at z=0."""
+    """Vertical gravity (mGal) of a buried sphere. z positive down, obs at z=0.
+
+    The density contrast is ``density_contrast`` in kg/m^3, or ``density`` in
+    g/cc (see :func:`_density_contrast`).
+    """
     x0 = float(body.get("x0", 0.0)); y0 = float(body.get("y0", 0.0))
     z0 = float(body.get("z0", 10.0)); R = float(body.get("radius", 5.0))
-    drho = float(body.get("density_contrast", 300.0))
+    drho = _density_contrast(body)
     mass = (4.0 / 3.0) * np.pi * R ** 3 * drho
     dx = np.asarray(xobs, float) - x0
     dy = np.asarray(yobs, float) - y0
@@ -38,7 +63,7 @@ def gravity_prism(xobs: np.ndarray, yobs: np.ndarray, body: Dict[str, Any]) -> n
     Observation x/y coordinates follow NumPy broadcasting, including a scalar
     coordinate shared by every station. The result has their broadcast shape.
     """
-    drho = float(body.get("density_contrast", 300.0))
+    drho = _density_contrast(body)
     x1 = float(body["x1"]); x2 = float(body["x2"])
     y1 = float(body["y1"]); y2 = float(body["y2"])
     z1 = float(body["z1"]); z2 = float(body["z2"])

@@ -2108,6 +2108,82 @@ def reciprocal_shot_check(
     return kept, dropped
 
 
+def pull_back_late_picks(
+    picks: Sequence[FirstBreakPick],
+    traces: np.ndarray,
+    gained: np.ndarray,
+    dt: float,
+    rise: float = 10.0,
+    window_fraction: float = 0.7,
+    ahead_s: float = 0.002,
+    smooth_s: float = 0.002,
+    min_shift_s: float = 0.002,
+) -> List[FirstBreakPick]:
+    """Move the picks that landed on a later phase back to where their trace first rose.
+
+    A threshold picker waits for a fraction of the trace's peak. Close to the
+    shot the first arrival is weak beside the waves that follow it (the
+    surface wave can be a thousand times stronger), so the threshold is only
+    crossed several milliseconds into those: on one line, picks 1.5 to 2 m
+    from the shot sat 8 ms after the arrival and made the refractor look
+    faster and deeper.
+
+    Each timed pick gets an AIC onset (Maeda, 1985) on its trace as recorded
+    (``traces``, samples by traces, column ``trace_index``), searched from
+    ``1 - window_fraction`` of the pick's time to ``ahead_s`` after it. The
+    pick is late when the smoothed envelope of the picked trace (``gained``,
+    ``smooth_s`` wide) has grown by ``rise`` or more between that onset and the
+    pick; a pick on its wave's first rise has grown a few times (3 to 5 on the
+    bundled lines). A late pick is put at its onset plus what the other picks
+    of the record lie after theirs (the median, with at least four of them;
+    none otherwise), so that it is timed as they are and the record's curve
+    stays in one piece - AIC onsets on every trace made the curve ragged and
+    left out more picks than they saved. A pick moves only if that takes it
+    back by ``min_shift_s`` or more: on a noisy trace the onset wanders by a
+    millisecond or two with the window. Returns the picks, those corrected
+    replaced; ``rise`` 0 or below leaves them as they are.
+    """
+    from dataclasses import replace
+
+    from scipy.signal import hilbert
+    from scipy.ndimage import uniform_filter1d
+
+    pick_list = list(picks)
+    if not rise or rise <= 0 or dt <= 0:
+        return pick_list
+    raw = np.asarray(traces, dtype=float)
+    gain = np.asarray(gained, dtype=float)
+    width = max(3, int(round(smooth_s / dt)))
+    rows: List[Tuple[int, int, int, float]] = []         # pick, sample, onset, growth
+    for k, pick in enumerate(pick_list):
+        if not (np.isfinite(pick.time_s) and pick.time_s > 0):
+            continue
+        column, sample = int(pick.trace_index), int(round(pick.time_s / dt))
+        if not 0 <= column < raw.shape[1] or sample >= raw.shape[0]:
+            continue
+        first, last = int((1.0 - window_fraction) * sample), min(raw.shape[0], sample + int(ahead_s / dt))
+        trace, scaled = raw[:, column], gain[:, column]
+        if last - first < 8 or not (np.all(np.isfinite(trace[first:last]))
+                                    and np.all(np.isfinite(scaled))):
+            continue
+        onset = first + _aic_minimum(trace[first:last] - np.median(trace))
+        if onset >= sample:
+            continue
+        envelope = uniform_filter1d(np.abs(hilbert(scaled - np.median(scaled))), width)
+        rows.append((k, sample, onset, float(envelope[sample] / max(envelope[onset], 1e-12))))
+    late = [row for row in rows if row[3] >= rise]
+    after = [sample - onset for _, sample, onset, grown in rows if grown < rise]
+    delay = int(round(float(np.median(after)))) if len(after) >= 4 else 0
+    for k, sample, onset, _ in late:
+        moved = onset + delay
+        if (sample - moved) * dt < min_shift_s:
+            continue
+        pick = pick_list[k]
+        pick_list[k] = replace(pick, time_s=float(moved * dt),
+                               amplitude=float(gain[moved, int(pick.trace_index)]))
+    return pick_list
+
+
 def pick_and_correct(
     data: SeismicDataset | SeismicShotGather | np.ndarray,
     dt: Optional[float] = None,
@@ -2122,21 +2198,25 @@ def pick_and_correct(
     polarity: float = 1.0,
     place: Optional[Callable[[List[FirstBreakPick]], List[FirstBreakPick]]] = None,
     repick: bool = True,
+    late_phase_rise: float = 10.0,
 ) -> Tuple[List[FirstBreakPick], List[FirstBreakPick]]:
     """First-arrival picks, with the ones that stray from their shot's curve picked again.
 
     The automatic picking the seismic workflow and the studio's Seismic page
-    share, in three steps:
+    share, in four steps:
 
     1. :func:`pick_first_breaks` on the traces with automatic gain control
        (:func:`apply_agc`, a window of ``agc_window`` seconds; 0 for none)
        and, given ``bandpass`` as four corner frequencies in Hz, a band-pass
        filter;
-    2. ``place``, given, puts the picks on the survey's geometry - a
+    2. :func:`pull_back_late_picks`, which moves a pick that landed on a later
+       phase back to where its trace first rose (``late_phase_rise`` is how
+       much the envelope must have grown by then; 0 skips it);
+    3. ``place``, given, puts the picks on the survey's geometry - a
        coordinate file, or the shot and geophone positions set by hand -
-       since the curves of step 3 are functions of offset; without it the
+       since the curves of step 4 are functions of offset; without it the
        trace headers' positions are used;
-    3. :func:`repick_against_curve` on the traces as recorded, without gain
+    4. :func:`repick_against_curve` on the traces as recorded, without gain
        (``repick=False`` skips it).
 
     ``data`` is what :func:`pick_first_breaks` takes, and each pick's
@@ -2164,6 +2244,8 @@ def pick_and_correct(
     picks = pick_first_breaks(gained, dt=step, headers=trace_headers, threshold=threshold,
                               noise_multiplier=noise_multiplier, min_time=min_time,
                               max_time=max_time, polarity=polarity)
+    if late_phase_rise:
+        picks = pull_back_late_picks(picks, traces, gained, step, rise=float(late_phase_rise))
     if place is not None:
         picks = list(place(picks))
     repicked: List[FirstBreakPick] = []
@@ -2264,6 +2346,7 @@ __all__ = [
     "bandpass_filter",
     "pick_first_breaks",
     "pick_and_correct",
+    "pull_back_late_picks",
     "screen_picks",
     "PickScreen",
     "neighbour_shot_check",

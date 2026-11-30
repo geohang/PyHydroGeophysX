@@ -169,6 +169,30 @@ def test_velocity_inverse_round_trips_with_variable_porosity(model):
                                water, atol=1e-12)
 
 
+@pytest.mark.parametrize("matrix", [(36.6, 45., .1), (50., 35., .05), (55., 50., .03),
+                                    (20., 8., .5), (36., 30., .01)])
+def test_dem_moduli_solved_together_are_the_roots_of_each_cell(matrix):
+    """The DEM moduli of every cell are bisected together. They must be the
+    roots scipy.optimize.root finds cell by cell, the earlier solve, for wet
+    and dry cells, a porosity of zero (the mineral itself) and a high one."""
+    from PyHydroGeophysX.petrophysics.velocity_models import (
+        DEMModel, _dem_cell_by_root, _dem_coefficients, velDEM)
+
+    bulk, shear, aspect = matrix
+    phi = np.array([0., 1e-6, .05, .2, .35, .6, .9])
+    sat = np.array([0., 1., .5, .25, 1., .8, 0.])
+    k_eff, g_eff, vp = DEMModel().calculate_velocity(phi, sat, bulk, shear, 2650., aspect)
+    fluid = 1.99 * sat**3 + .01
+    by_root = np.array([_dem_cell_by_root(i, phi[i], fluid[i], bulk, shear,
+                                          _dem_coefficients(bulk, shear, aspect))
+                        for i in range(phi.size)])
+    np.testing.assert_allclose(k_eff, by_root[:, 0], rtol=1e-12)
+    np.testing.assert_allclose(g_eff, by_root[:, 1], rtol=1e-12)
+    assert k_eff[0] == bulk and g_eff[0] == shear
+    np.testing.assert_array_equal(np.stack(velDEM(phi, bulk, shear, 2650., sat, aspect)),
+                                  np.stack([k_eff, g_eff, vp]))
+
+
 @pytest.mark.parametrize("model", ["linear", "wyllie", "raymer"])
 @pytest.mark.parametrize("alias", [True, False])
 def test_coupling_inverts_the_velocity_model_it_forwards_with(model, alias):
@@ -224,9 +248,25 @@ def test_a_single_flat_layer_runs_the_gravity_forward_model():
     _, clean, _, contrast = hydro_to_gravity(
         np.full((1, 3), .2), np.full((1, 3), .4), [0., -10.],
         mesh_nx=3, mesh_nz=3, noise_level=0)
-    assert clean.shape == (3,) and np.all(np.isfinite(clean)) and np.all(clean != 0)
+    # Water in the pores adds mass below the stations: the anomaly is positive
+    # (positive down), not the negative SimPEG's upward gz gave.
+    assert clean.shape == (3,) and np.all(np.isfinite(clean)) and np.all(clean > 0)
     np.testing.assert_allclose(clean[0], clean[2])   # a symmetric model, a symmetric response
     np.testing.assert_allclose(contrast, 200., rtol=.01)   # 0.2 of water in place of air
+
+
+def test_a_gravity_body_given_its_density_in_g_per_cc_is_that_body():
+    """``density`` (g/cc), the key the joint page's example passes, is the
+    body's contrast: it was ignored for the 300 kg/m3 default, so a 0.5 g/cc
+    body gave a 0.3 g/cc anomaly. A value no rock has is refused."""
+    from PyHydroGeophysX.forward.gravmag import gravity_sphere
+
+    x, y = np.array([0.0, 30.0]), np.zeros(2)
+    body = {"z0": 45.0, "radius": 28.0}
+    np.testing.assert_allclose(gravity_sphere(x, y, {**body, "density": 0.5}),
+                               gravity_sphere(x, y, {**body, "density_contrast": 500.0}))
+    with pytest.raises(ValueError):
+        gravity_sphere(x, y, {**body, "density": 300.0})
 
 
 @pytest.mark.parametrize("bottom", [np.full(4, -10.), np.array([-10., -7., -5., -8.])],
@@ -314,6 +354,33 @@ def test_correlated_posterior_matches_gaussian_conditioning():
     posterior = linearized_posterior(J, Cd, prior)
     np.testing.assert_allclose(posterior, expected, atol=1e-13)
     assert np.linalg.eigvalsh(prior - posterior).min() > -1e-12
+
+
+@pytest.mark.parametrize("sparse_wm,alpha,held", [(True, 0., False), (True, .05, True), (False, .05, False)])
+def test_regularized_posterior_std_is_the_inverse_precisions_diagonal(sparse_wm, alpha, held):
+    """The variances come from the Cholesky factor, inverted in the precision's
+    own buffer, without forming the covariance. They have to be the diagonal
+    of the inverse of J^T Wd^2 J + lambda (Wm^T Wm + alpha I), over more rows
+    than one block of the in-place symmetrisation, held cells given zero."""
+    import scipy.sparse as sp
+
+    from PyHydroGeophysX.uncertainty import regularized_posterior_std
+
+    rng = np.random.default_rng(8)
+    n, lam = 700, 3.
+    J = rng.standard_normal((300, n)) * np.exp(-np.arange(n) / 300.)
+    weights = rng.uniform(1., 4., 300)
+    differences = sp.diags([np.ones(n - 1), -np.ones(n - 1)], [0, 1], shape=(n - 1, n)).tocsr()
+    free = np.ones(n, dtype=bool)
+    if held:
+        free[::7] = False
+    std = regularized_posterior_std(J, weights, differences if sparse_wm else differences.toarray(),
+                                    lam, alpha, free=free)
+    Jf, Wf = J[:, free], differences[:, free]
+    precision = (Jf.T @ (Jf * weights[:, None] ** 2) + lam * (Wf.T @ Wf).toarray()
+                 + lam * alpha * np.eye(int(free.sum())))
+    np.testing.assert_allclose(std[free], np.sqrt(np.diag(np.linalg.inv(precision))), rtol=1e-9)
+    assert np.all(std[~free] == 0.)
 
 
 def test_resolution_whitens_with_the_transpose_of_a_nonsymmetric_weight():
@@ -522,6 +589,69 @@ def test_ertforward_updates_only_marker_2_and_keeps_the_rest_in_ohm_m():
     np.testing.assert_allclose(log_response, np.log(operator.matrix @ expected))
 
 
+@pytest.mark.parametrize("change,in_the_run", [
+    (None, True), ("readings", True), ("electrodes", True), ("readings", False)])
+def test_an_ert_operator_handed_primary_potentials_solves_as_pygimlis_own(change, in_the_run):
+    """The operators of one profile take the primary potentials the first one
+    worked out, each as a copy of its own. pyGIMLi's core empties the matrix
+    it was handed when the operator's data change and solves on with zeros:
+    apparent resistivities half off on fielddataline2, with a console warning
+    only. So a handed operator is given whole potentials again, during the
+    run and after it, whether a response or a Jacobian is asked for first.
+
+    The potentials and the response are compared, not the Jacobian's entries:
+    after the tests before this one, pyGIMLi's own operator builds a Jacobian
+    with a few entries off in about one build in twenty."""
+    pg = pytest.importorskip("pygimli")
+    from pygimli.physics import ert
+
+    from PyHydroGeophysX.forward._primary_potentials import (
+        SharedPotentialERTModelling, shared_primary_potentials)
+
+    x = np.arange(12.)
+    survey = ert.createData(elecs=np.column_stack([x, 1.5 * np.sin(x / 3.)]), schemeName="dd")
+    survey["k"] = pg.Vector(survey.size(), 1.)
+    mesh = pg.meshtools.createParaMesh(survey, quality=32, paraDepth=4, boundary=1)
+
+    def operator(kind, data):
+        fop = kind()
+        fop.setData(data)
+        fop.setMesh(mesh)
+        return fop
+
+    def potentials(fop):
+        return np.array(pg.Matrix(fop._core.primaryPotential()))
+
+    changed = survey.copy()
+    if change == "readings":
+        changed.markInvalid(pg.core.BVector(np.arange(survey.size()) % 3 == 0))
+    elif change == "electrodes":
+        used = np.column_stack([np.asarray(survey[name], dtype=int) for name in "abmn"])
+        changed.markInvalid(pg.core.BVector((used == 11).any(axis=1)))
+    changed.removeInvalid()
+    changed.removeUnusedSensors()
+
+    own = operator(ert.ERTModelling, changed)
+    centres = np.array(own.paraDomain.cellCenters())
+    model = 100. * 3. ** np.sin(centres[:, 0] / 2.)
+    expected = np.array(own.response(model))
+
+    with shared_primary_potentials():
+        first = operator(SharedPotentialERTModelling, survey)
+        first.response(model)
+        handed = operator(SharedPotentialERTModelling, survey)
+        handed.response(model)
+        assert first._phgx_handed is None and handed._phgx_handed is not None
+        if change and in_the_run:
+            handed.setData(changed)
+            handed.createJacobian(model)
+            np.testing.assert_array_equal(potentials(handed), potentials(own))
+    if change and not in_the_run:
+        handed.setData(changed)
+    np.testing.assert_allclose(np.array(handed.response(model)), expected, rtol=1e-8)
+    np.testing.assert_array_equal(potentials(handed), potentials(own))
+
+
 @pytest.fixture
 def em_line(monkeypatch):
     """A two-sounding line with its file input and physics replaced; the LCI solver is real."""
@@ -595,6 +725,28 @@ def test_a_failed_em_sounding_is_counted_named_and_left_blank(em_line, monkeypat
     assert "sounding 2" in result["warnings"][0] and "no gates survive" in result["warnings"][0]
 
 
+def test_an_independent_em_line_reads_its_depth_from_the_sensitivity():
+    # Independent 1D fits left no sensitivity behind: the section faded every
+    # column as unresolved at S >= 0.8, while the quality page quoted the
+    # diffusion-depth rule under that threshold's label.
+    pytest.importorskip("simpeg")
+    from PyHydroGeophysX.workflows import em1d
+
+    project = str(em1d.example_catalog()["synthetic_tem_lci"]["path"])
+    head = em1d.load_sounding(project, "TDEM", moment="LM+HM")
+    inversion = {**em1d.preset_inversion("ground_tem"), **head["inversion_defaults"],
+                 "lci_mode": "off", "robust_errors": False, "reject_outliers": False,
+                 "parallel_workers": 1}
+    result = em1d.invert_line(project, "TDEM", {**head["system"], "tem_moment": "LM+HM"},
+                              inversion, max_soundings=3)
+    sensitivity, edges = result["sensitivity"], np.asarray(result["depth_edges"])
+    assert result["n_inverted"] == 3 and np.isfinite(sensitivity).all()
+    threshold = result["doi_threshold"]
+    expected = [edges[min(np.flatnonzero(row >= threshold)[-1] + 1, edges.size - 1)]
+                for row in sensitivity]
+    np.testing.assert_allclose(result["doi"], expected)
+
+
 def test_a_tem_line_inverts_alike_with_or_without_its_recorded_system():
     # The data sign was read from the caller's geometry alone, while the rest
     # of the forward geometry was completed from the station's recorded system:
@@ -647,6 +799,33 @@ def test_a_tem_jacobian_and_its_operators_are_what_the_line_needs():
     with _worker_pool(4) as pool:
         passes = [_map_soundings(pool, lambda s: id(_LANE.cache), 12) for _ in range(3)]
     assert passes[0] == passes[1] == passes[2] and len(set(passes[0])) == 4
+
+
+def test_a_tilted_tem_coil_sees_the_horizontal_field_too():
+    # Three TEM2Go repeats carried with the coil tilted ~10 degrees towards the
+    # loop inverted, with a level coil, to a top 4-5 times more resistive
+    # than on the other days. The tilted coil records cos(a) Bz + sin(a) Bh,
+    # Bh pointing to the loop: here the -x field, which lowers early gates.
+    pytest.importorskip("simpeg")
+    from PyHydroGeophysX.forward.em1d import _tdem_config
+    from PyHydroGeophysX.forward.tdem_forward import TDEMForwardModeling
+
+    geom = {"source_radius": 0.355, "loop_turns": 4, "source_moment": 1.0, "tx_rx_sep": 15.0,
+            "height": 1.0, "receiver_type": "dbdt"}
+    times = np.geomspace(6e-6, 4e-4, 12)
+    thick, sigma = np.array([2.0, 8.0]), np.array([0.05, 0.1, 0.01])
+    level, tilted = (TDEMForwardModeling(thick, _tdem_config({**geom, "rx_tilt": a}, times))
+                     for a in (0.0, 12.0))
+    a = np.radians(12.0)
+    weights = tilted._gate_weights
+    for fast, slow in ((tilted.forward, tilted.simulation.dpred),
+                       (tilted.sensitivity, tilted.simulation.getJ)):
+        bz, bx = np.split(np.asarray(slow(sigma), dtype=float), 2)
+        expected = np.cos(a) * bz - np.sin(a) * bx
+        expected = expected if weights is None else weights @ expected
+        np.testing.assert_allclose(fast(sigma), expected, atol=1e-8 * np.abs(expected).max())
+    ratio = tilted.forward(sigma) / level.forward(sigma)
+    assert ratio[0] < 0.75 and abs(ratio[-1] - 1.0) < 0.1
 
 
 def test_a_survey_is_mapped_between_its_lines_and_no_further(tmp_path):
@@ -958,6 +1137,251 @@ def test_a_3d_mesh_from_an_electrode_file_keeps_every_electrode_on_a_node(tmp_pa
     assert (~inverted).any() and np.all(np.abs(centres[inverted, 0] - 5.0) < 15.0)
 
 
+def _prism_survey(tmp_path, **settings):
+    """A surface grid of electrodes on the 3D builder's PyGIMLi prism mesh."""
+    from PyHydroGeophysX.core import mesh_3d
+
+    return mesh_3d.generate_mesh({
+        "mesh_type": "Surface with topography", "array_type": "Surface grid",
+        "mesh_engine": "PyGIMLi prism", "dx": 2.0, "dy": 2.0, "x_offset": 0.0,
+        "y_offset": 0.0, "topography_type": "Flat", "z_flat": 0.0, "attractor_distance": 5.0,
+        "boundary_refinement": 2.0, "boundary_extension": 1.4, "outer_spreads": 4.0,
+        "output_dir": str(tmp_path), **settings})
+
+
+def test_a_3d_forward_over_a_thin_layer_reads_as_the_layered_earth(tmp_path):
+    """The 3D builder's prism mesh and forward, Wenner on a line over 2 m of
+    10 ohm-m on 100 ohm-m: each reading is the layered earth's 13.80 ohm-m
+    (PyGIMLi's 1-D VES) within 3 %. The forward took a value per mesh cell
+    for a model of the inverted cells only and put them on the wrong cells
+    (11 ohm-m); the prism mesh laid its top layers coarse; and a grid's
+    scheme ran on from the end of one row into the next (negative k)."""
+    pg = pytest.importorskip("pygimli")
+    import pandas as pd
+    from pygimli.physics.ves import VESModelling
+
+    from PyHydroGeophysX.core import mesh_3d
+    from PyHydroGeophysX.forward.ert3d import run_ert3d_forward
+
+    layer = {"name": "layer", "x": [-1e4, 1e4], "y": [-1e4, 1e4], "z": [-2.0, 0.0],
+             "resistivity": 10.0}
+    built = _prism_survey(tmp_path, nx=6, ny=1, electrode_refinement=0.5, para_depth=10.0,
+                          dz_fine=0.5, dz_coarse=1.0, zones=[layer])
+    levels = np.unique(np.round(np.asarray(built["mesh"].positions())[:, 2], 6))
+    assert {-0.5, -1.0, -1.5, -2.0} <= set(levels)
+    out = run_ert3d_forward(built["mesh"], built["electrodes"], scheme="wa", background_res=100.0,
+                            noise=0.0, output_dir=str(tmp_path), zones=[layer])
+    rhoa = np.asarray(pg.load(out["data_file"])["rhoa"])
+    exact = VESModelling(ab2=np.array([3.0]), mn2=np.array([1.0])).response(
+        pg.Vector([2.0, 10.0, 100.0]))[0]
+    assert rhoa.size == 3 and np.allclose(rhoa, exact, rtol=0.03)
+
+    grid = pd.DataFrame([(x, y, 0.0) for y in range(0, 8, 2) for x in range(0, 8, 2)],
+                        columns=["x", "y", "z"])
+    data = mesh_3d.create_3d_ert_data_container(grid, scheme="wa")
+    quads = np.column_stack([np.asarray(data[key], dtype=int) for key in "abmn"])
+    on_row = np.ptp(grid["y"].to_numpy()[quads], axis=1) == 0
+    on_column = np.ptp(grid["x"].to_numpy()[quads], axis=1) == 0
+    assert np.all(np.asarray(data["k"]) > 0) and np.all(on_row | on_column)
+    assert on_row.sum() == on_column.sum() == 4
+
+
+def test_a_3d_forward_over_a_hill_keeps_its_lines_and_reads_a_uniform_ground(tmp_path):
+    """A 6 x 4 grid over a 1.5 m hill: the scheme runs along every row and
+    column, as on flat ground (a row broke where the ground turned, and lost
+    its lines), and a uniform 100 ohm-m ground reads 100 ohm-m (with the
+    flat-ground factors the file had, up to 2.3 times that)."""
+    pg = pytest.importorskip("pygimli")
+
+    from PyHydroGeophysX.core import mesh_3d
+    from PyHydroGeophysX.forward.ert3d import run_ert3d_forward
+
+    sizes = {}
+    for topography in ("Flat", "Gaussian hill"):
+        built = _prism_survey(tmp_path, nx=6, ny=4, topography_type=topography, hill_base=0.0,
+                              hill_amp=1.5, hill_sigma=3.0, hill_cx=5.0, hill_cy=3.0,
+                              electrode_refinement=1.0, para_depth=6.0, dz_fine=1.0,
+                              dz_coarse=2.0)
+        sizes[topography] = mesh_3d.create_3d_ert_data_container(
+            built["electrodes"], scheme="dd").size()
+    assert sizes["Gaussian hill"] == sizes["Flat"] > 0
+    out = run_ert3d_forward(built["mesh"], built["electrodes"], scheme="dd",
+                            background_res=100.0, noise=0.0, output_dir=str(tmp_path))
+    data = pg.load(out["data_file"])
+    np.testing.assert_allclose(np.asarray(data["rhoa"]), 100.0, rtol=1e-6)
+    # Held in a name: an array taken from a container that is let go at once
+    # views freed memory (it came back empty in one run of the suite in four).
+    flat = mesh_3d.create_3d_ert_data_container(built["electrodes"], scheme="dd")
+    assert np.ptp(np.asarray(data["k"]) / np.array(flat["k"])) > 0.05
+
+
+def test_a_3d_surveys_geometric_factors_take_one_run_and_bind_adtlert_on_a_slope(tmp_path,
+                                                                                  monkeypatch):
+    """A 3-D survey's factors: the analytic half-space ones on flat ground,
+    with no forward run; on a 1.5 m bump, one homogeneous run's, which are PyGIMLi's
+    numerical ones sign and all (the run returns |kU|). ADTLERT forms apparent
+    resistivity with factors of its own: on the bump, data whose factors are
+    a flat ground's formula (or missing) get the mesh's although the check is
+    off, and data carrying topography-aware factors of their own are taken as
+    they are, with nothing computed. Flat ground and the other engines keep
+    "off"."""
+    pg = pytest.importorskip("pygimli")
+    monkeypatch.setattr(pg, "getCachePath", lambda: str(tmp_path))
+    from pygimli.physics import ert
+
+    from PyHydroGeophysX.inversion.ert_inversion import _adtlert_factor_check, _mesh_factors
+    from PyHydroGeophysX.inversion.ert_mesh import build_inversion_mesh
+
+    # A bump, not a plane: on a planar slope the half-space formula with the
+    # distances along the ground is exact, and a file's k may well be it.
+    for slope in (0.0, 1.5):
+        data = pg.DataContainerERT()
+        for x in (0.0, 2.0, 4.0, 6.0):
+            for y in (0.0, 2.0, 4.0):
+                data.createSensor(pg.Pos(x, y, 50.0 + slope * np.exp(-((x - 3) ** 2 + (y - 2) ** 2) / 4)))
+        for quad in ((0, 3, 6, 9), (1, 4, 7, 10), (2, 5, 8, 11), (0, 3, 1, 4), (9, 6, 10, 7)):
+            data.createFourPointData(data.size(), *quad)
+        mesh = build_inversion_mesh(data, para_depth=4.0, para_boundary=1.0, survey_3d=True)
+        factors, how = _mesh_factors(data, mesh)
+        if slope:
+            expected = np.asarray(ert.createGeometricFactors(data, numerical=True, mesh=mesh))
+        else:
+            sensors = np.asarray(data.sensorPositions())
+            a, b, m, n = (sensors[np.asarray(data[key], dtype=int)] for key in "abmn")
+            gap = lambda p, q: 1.0 / np.linalg.norm(p - q, axis=1)  # noqa: E731
+            expected = 2.0 * np.pi / (gap(a, m) - gap(a, n) - gap(b, m) + gap(b, n))
+        np.testing.assert_allclose(factors, expected, rtol=0.03 if slope else 1e-9)
+        assert ("analytic" in how) == (slope == 0.0)
+        policy, mesh_factors, _ = _adtlert_factor_check("adtlert", "off", data, mesh)
+        assert policy == ("fix" if slope else "off")
+        assert (mesh_factors is not None) == bool(slope)
+        assert _adtlert_factor_check("pyhydro", "off", data, mesh) == ("off", None, "")
+        data["k"] = expected                    # topography-aware factors of its own
+        for asked in ("off", "fix"):            # taken as they are, at no cost
+            assert _adtlert_factor_check("adtlert", asked, data, mesh) == (
+                "off" if slope else asked, None, "")
+
+    # Two boreholes under flat ground: buried electrodes take the numerical
+    # factors, signs included (flattened onto the ground, a borehole's
+    # electrodes fall on one point and the analytic factors are infinite).
+    holes = pg.DataContainerERT()
+    for x in (0.0, 4.0):
+        for z in (-2.0, -3.0, -4.0, -5.0):
+            holes.createSensor(pg.Pos(x, 0.0, z))
+    for quad in ((0, 4, 1, 5), (0, 1, 4, 5), (2, 6, 3, 7), (3, 7, 2, 6)):
+        holes.createFourPointData(holes.size(), *quad)
+    grid = pg.createGrid(x=np.arange(-6.0, 11.0), y=np.arange(-5.0, 6.0), z=np.arange(-10.0, 0.5))
+    for cell in grid.cells():
+        cell.setMarker(2)
+    for face in grid.boundaries():
+        if face.outside():
+            face.setMarker(pg.core.MARKER_BOUND_HOMOGEN_NEUMANN if abs(face.center().z()) < 1e-9
+                           else pg.core.MARKER_BOUND_MIXED)
+    factors, how = _mesh_factors(holes, grid)
+    expected = np.asarray(ert.createGeometricFactors(holes, numerical=True, mesh=grid))
+    assert "numerically" in how and np.all(np.sign(factors) == np.sign(expected))
+    np.testing.assert_allclose(factors, expected, rtol=0.1)
+
+
+def test_a_time_lapse_series_over_a_hill_gets_the_meshs_factors_for_adtlert(tmp_path, monkeypatch):
+    """Files that carry flat-ground factors over a hill: for ADTLERT, which
+    forms apparent resistivity with factors of its own, each survey's k becomes
+    the mesh's, found once for the series and kept on disk, and every transfer
+    resistance stays (left alone, a 3-D series came out 1.5x too resistive).
+    A series carrying topography-aware factors of its own, the in-house engine
+    (which uses each file's k on both sides) and flat ground are left alone."""
+    pg = pytest.importorskip("pygimli")
+    monkeypatch.setattr(pg, "getCachePath", lambda: str(tmp_path))
+    from pygimli.physics import ert
+
+    from PyHydroGeophysX.inversion.ert_inversion import ensure_series_geometric_factors
+    from PyHydroGeophysX.inversion.ert_mesh import build_inversion_mesh
+
+    x = np.arange(0.0, 24.0)
+    for height in (0.0, 3.0):
+        scheme = ert.createData(
+            elecs=np.column_stack([x, height * np.exp(-((x - 11.5) / 5.0) ** 2)]),
+            schemeName="dd")
+        a, b, m, n = (x[np.asarray(scheme[key], dtype=int)] for key in "abmn")
+        flat = 2 * np.pi / (1 / abs(a - m) - 1 / abs(a - n) - 1 / abs(b - m) + 1 / abs(b - n))
+        series = []
+        for step in range(2):
+            data = pg.DataContainerERT(scheme)
+            data["k"] = flat
+            data["rhoa"] = np.full(data.size(), 100.0 + step)
+            series.append(data)
+        resistances = [np.array(data["rhoa"]) / flat for data in series]
+        mesh = build_inversion_mesh(series[0], para_depth=6.0)
+        assert not ensure_series_geometric_factors(series, mesh, engine="pyhydro")["checked"]
+        report = ensure_series_geometric_factors(series, mesh, engine="adtlert")
+        if not height:
+            assert not report["checked"]
+            assert all(np.array_equal(np.array(data["k"]), flat) for data in series)
+            continue
+        # A profile's mesh is solved unrefined: within 3 % of PyGIMLi's refined
+        # factors for 95 % of the readings (7 % at most), five times faster.
+        expected = np.asarray(ert.createGeometricFactors(scheme, numerical=True, mesh=mesh))
+        assert report["rebuilt"] == 2
+        for data, resistance in zip(series, resistances):
+            assert np.percentile(np.abs(np.array(data["k"]) / expected - 1.0), 95) < 0.03
+            np.testing.assert_allclose(np.array(data["rhoa"]) / np.array(data["k"]), resistance,
+                                       rtol=1e-9)
+        own = [np.array(data["k"]) for data in series]
+        again = ensure_series_geometric_factors(series, mesh, engine="adtlert")
+        assert not again["checked"] and again["own_factors"] == 2
+        assert all(np.array_equal(np.array(data["k"]), k) for data, k in zip(series, own))
+
+
+@pytest.mark.parametrize("changed", [None, "stiffness", "indices", "spd"])
+def test_adtlert_terrain_setup_solves_one_discretization_once(changed):
+    """Over topography ADTLERT solves unit potentials for its primary field and
+    for its geometric factors, by default on one discretization under two
+    names; the second then takes the first's (2.9 s of a 5.9 s setup). Two that
+    differ in anything the potentials depend on are both solved, and each
+    solve's scaffolding is still released once its result is kept."""
+    pytest.importorskip("pygimli")
+    from PyHydroGeophysX.inversion.ert_inversion import (
+        _DISCRETIZATION_ARRAYS,
+        _release_adtlert_terrain_setup,
+    )
+
+    def discretization(name, change=None):
+        arrays = {key: np.arange(12.0).reshape(4, 3) + index
+                  for index, key in enumerate(_DISCRETIZATION_ARRAYS)}
+        pattern = SimpleNamespace(shape=(4, 4), indptr=np.arange(5), indices=np.arange(4))
+        if change in arrays:
+            arrays[change][0, 0] += 1e-12
+        if change == "indices":
+            pattern.indices = np.array([0, 1, 3, 2])
+        return SimpleNamespace(name=name, pattern=pattern, spd=change != "spd", **arrays)
+
+    class Forward:          # ADTLERT 0.3's caching of the two solves, in miniature
+        def __init__(self):
+            self.primary_potential_discretization = discretization("primary_potential")
+            self.geometric_discretization = discretization("geometric", changed)
+            self._cache, self._solver, self.solved = {}, SimpleNamespace(_plans={}), []
+
+        def _potentials(self, d):
+            key = f"{d.name}_sub_potentials"
+            if key not in self._cache:
+                self.solved.append(d.name)
+                self._cache[key] = np.full(3, 2.0)
+            return self._cache[key]
+
+        def _unit_primary(self):
+            self._cache["auxiliary_sub_potentials"] = self._potentials(
+                self.primary_potential_discretization)[:2]
+
+        def _geometric_factors(self):
+            self._cache["geometric_factors"] = 1.0 / self._potentials(self.geometric_discretization)
+
+    forward = Forward()
+    assert _release_adtlert_terrain_setup(forward)
+    assert forward.solved == ["primary_potential"] + ([] if changed is None else ["geometric"])
+    np.testing.assert_array_equal(forward._cache["geometric_factors"], np.full(3, 0.5))
+    assert sorted(forward._cache) == ["auxiliary_sub_potentials", "geometric_factors"]
+
+
 def test_a_profile_on_a_3d_mesh_is_laid_along_x_and_read_back_on_the_line(tmp_path):
     """A 2-D profile (elevation in y) laid into a volume at (x, 0, elevation);
     the section reads the volume's cell on the line, and a model handed back
@@ -1074,6 +1498,16 @@ def test_prisms_split_into_tetrahedra_that_fill_them_and_fit_together():
     assert counts.max() == 2 and np.sum(counts == 1) == sum(outer)
 
 
+def _skip_where_torch_meets_another_openmp():
+    """Torch beside a second OpenMP runtime aborts the whole test process (OMP
+    Error #15), so such an environment skips the tests that load ADTLERT."""
+    from PyHydroGeophysX._internal.openmp import openmp_conflict
+
+    reason = openmp_conflict()
+    if reason:
+        pytest.skip(reason)
+
+
 def test_adtlert_background_prolongation_built_sparse_matches_adtlerts_own():
     """ADTLERT fills the background cells from the parameter cells through a
     (cells x parameters) map it holds dense, gigabytes on a 3-D mesh; the
@@ -1085,6 +1519,7 @@ def test_adtlert_background_prolongation_built_sparse_matches_adtlerts_own():
     from PyHydroGeophysX.inversion.ert_mesh import survey_volume_mesh, tetrahedral_mesh
 
     ert_inversion._enable_adtlert_float64()  # before adtlert is first imported
+    _skip_where_torch_meets_another_openmp()
     pytest.importorskip("adtlert")
     from adtlert.forward import mesh_to_adtlert
 
@@ -1117,6 +1552,7 @@ def test_adtlert_3d_forward_matches_a_two_layer_ground():
     from PyHydroGeophysX.inversion.ert_mesh import survey_volume_mesh
 
     ert_inversion._enable_adtlert_float64()  # before adtlert is first imported
+    _skip_where_torch_meets_another_openmp()
     pytest.importorskip("adtlert")
     if ert_inversion._resolve_ert_engine("adtlert") != "adtlert":
         pytest.skip("the ADTLERT backend needs a CUDA GPU with cuDSS and NVRTC")
@@ -2048,6 +2484,32 @@ def test_the_shared_picker_keeps_the_origin_trace_and_times_traces_on_a_dc_level
     assert np.allclose([p.time_s for p in away], arrival[1:], atol=2 * dt)
 
 
+def test_a_pick_on_a_later_phase_is_pulled_back_to_where_its_wave_first_rose():
+    """A first arrival that grows slowly out of the noise, as one close to the
+    shot does beside the surface wave: the threshold picker reads it 7 ms
+    late, on the stronger phase behind it (1.5-2 m offsets of a field line
+    sat 8 ms late and made the refractor faster and deeper). pick_and_correct
+    puts it within 2.5 ms of the arrival and leaves the other picks alone."""
+    from PyHydroGeophysX.data_processing.seismic import pick_and_correct
+
+    rng = np.random.default_rng(1)
+    dt, n, n_traces = 0.0005, 400, 10
+    t = np.arange(n) * dt
+    traces = rng.normal(0.0, 1e-4, (n, n_traces))
+    arrival = 0.006 + 0.002 * np.arange(n_traces)
+    for r, onset in enumerate(arrival):
+        s = np.clip(t - onset, 0, None)
+        rise = (np.minimum(1.0, 0.01 * np.exp(s / 2.5e-3)) if r == 4
+                else 1 - np.exp(-s / 1.5e-3))
+        traces[:, r] += rise * np.sin(2 * np.pi * 40 * s) * (t >= onset) * np.exp(-s / 0.05)
+    late, _ = pick_and_correct(traces, dt=dt, agc_window=0.0, late_phase_rise=0, repick=False)
+    fixed, _ = pick_and_correct(traces, dt=dt, agc_window=0.0, repick=False)
+    assert late[4].time_s - arrival[4] > 5e-3
+    assert fixed[4].time_s - arrival[4] < 2.5e-3
+    assert ([p.time_s for i, p in enumerate(fixed) if i != 4]
+            == [p.time_s for i, p in enumerate(late) if i != 4])
+
+
 def test_the_neighbour_check_corrects_the_stray_pick_and_not_its_neighbour():
     """An off-end shot's far pick 10.5 ms early, inside its own shot's tolerance.
 
@@ -2080,6 +2542,33 @@ def test_the_neighbour_check_corrects_the_stray_pick_and_not_its_neighbour():
     time = {(p.source_x, p.receiver_x): p.time_s for p in kept}
     assert abs(time[(-4.0, 9.0)] - 0.034) <= 2 * dt
     assert time[(-2.0, 9.0)] == pytest.approx(0.030)
+
+
+def test_first_breaks_propagated_between_anchors_follow_the_arrival():
+    """Four hand picks on a gather whose automatic picks scatter by 3 ms: the
+    path through the other traces lands on the arrival (median within 3
+    samples; a back-pointer off by its jump put it 16 samples away)."""
+    from PyHydroGeophysX.data_processing.first_break_propagation import propagate_first_breaks
+
+    rng = np.random.default_rng(0)
+    dt, n_traces = 2.5e-4, 40
+    t = np.arange(800) * dt
+    x = np.arange(n_traces) * 2.0
+    arrival = np.round((0.004 + np.minimum(x / 600.0, 0.03 + x / 2500.0)) / dt).astype(int)
+    traces = 0.02 * rng.standard_normal((t.size, n_traces))
+    for j, k in enumerate(arrival):
+        ring = np.arange(t.size - k) * dt
+        traces[k:, j] += np.exp(-ring / 0.006) * np.sin(2 * np.pi * 80 * ring)
+    auto = arrival * dt + rng.normal(0., 0.003, n_traces)
+    manual = np.isin(np.arange(n_traces), [1, 14, 27, 38])
+    result = propagate_first_breaks(traces, t, np.arange(n_traces, dtype=float),
+                                    np.where(manual, arrival * dt, auto), auto, manual,
+                                    search_window_s=0.004, max_time_s=0.16,
+                                    learning_method="anchors")
+    picked = dict(result.updates)
+    assert sorted(picked) == list(np.flatnonzero(~manual))
+    miss = np.abs([picked[j] - arrival[j] for j in picked])
+    assert np.median(miss) <= 3 and miss.max() <= 16
 
 
 def _ricker(u, f):
@@ -2260,6 +2749,92 @@ def test_borehole_logs_read_in_metres_and_meet_a_section_on_the_map(tmp_path):
     assert profile_at(section, store.load(section), (500.0, 1000.0), "local") is None
 
 
+def test_a_semicolon_wells_table_with_decimal_commas_reads_its_numbers(tmp_path):
+    """A European export (semicolons, decimal commas, a byte-order mark) put
+    every well at no position, with status ok."""
+    from PyHydroGeophysX.data_processing.boreholes import read_wells
+
+    path = tmp_path / "w.csv"
+    path.write_text("well_id;easting;northing;ground_elevation\nS1;617700,5;4613690,25;209,5\n",
+                    encoding="utf-8-sig")
+    well, = read_wells(path)
+    assert (well.easting, well.northing, well.ground_elevation) == (617700.5, 4613690.25, 209.5)
+
+
+@pytest.mark.parametrize("reader,header", [
+    ("read_table", True), ("read_point_csv", True), ("table_header", True),
+    ("load_xyz_table", True), ("load_xyz_table", False)])
+def test_a_european_table_reads_as_its_comma_twin(tmp_path, reader, header):
+    """Semicolons, decimal commas and Latin-1 text loaded in Boreholes but failed
+    on the gravity/magnetics, seismic and GPR-elevation tables and the map's
+    placement, each read with a delimiter of its own."""
+    from PyHydroGeophysX.data_processing import table_io
+    from PyHydroGeophysX.qt_apps.project_map import read_point_csv
+
+    read = {"read_table": lambda path: table_io.read_table(path).to_numpy(dtype=float),
+            "read_point_csv": lambda path: np.column_stack(read_point_csv(path)),
+            "table_header": table_io.table_header,
+            "load_xyz_table": table_io.load_xyz_table}[reader]
+    comma, european = tmp_path / "comma.csv", tmp_path / "european.csv"
+    comma.write_text(("x (°),y,value\n" if header else "")
+                     + "617700.5,4613690.25,1.5\n2.25,3,4\n", encoding="utf-8")
+    european.write_bytes((("x (°);y;value\n" if header else "")
+                          + "617.700,5;4613690,25;1,5\n2,25;3;4\n").encode("latin-1"))
+    want = read(comma)
+    np.testing.assert_array_equal(read(european), want)
+    assert want == ["x (°)", "y", "value"] if reader == "table_header" else want[0, 0] == 617700.5
+
+
+@pytest.mark.parametrize("layout", ["points with x_m", "kmz line"])
+def test_a_kml_survey_line_places_a_section_where_the_file_says(tmp_path, layout):
+    """Add to Map places a section from Google Earth: points at their own
+    distance field whatever their order, or one line measured along the ground
+    from its first vertex; a longer section runs on along the end segments."""
+    import zipfile
+
+    from PyHydroGeophysX.data_processing.kml import kml_profile
+    from PyHydroGeophysX.qt_apps.project_map import place_profile
+
+    lon, lat = -91.586 + np.array([0.0, 6e-5, 1.2e-4]), 41.665
+    phi = np.deg2rad(lat)     # 6e-5 degrees of longitude here, on the WGS84 ellipsoid
+    step = 6378137 / np.sqrt(1 - 0.00669438 * np.sin(phi) ** 2) * np.cos(phi) * np.deg2rad(6e-5)
+    if layout == "kmz line":
+        body = ("<Placemark><name>L1</name><LineString><coordinates>"
+                + " ".join(f"{x},{lat},0" for x in lon) + "</coordinates></LineString></Placemark>")
+        want = [0.0, step, 2 * step]
+    else:
+        body = "".join(f"<Placemark><ExtendedData><Data name='x_m'><value>{d}</value></Data>"
+                       f"</ExtendedData><Point><coordinates>{x},{lat},0</coordinates></Point>"
+                       "</Placemark>" for d, x in ((11.5, lon[2]), (0, lon[0]), (5.75, lon[1])))
+        want = [0.0, 5.75, 11.5]
+    text = ('<?xml version="1.0" encoding="UTF-8"?><kml xmlns="http://www.opengis.net/kml/2.2">'
+            f"<Document>{body}</Document></kml>")
+    path = tmp_path / ("line.kmz" if layout == "kmz line" else "line.kml")
+    if layout == "kmz line":
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("doc.kml", text)
+    else:
+        path.write_text(text, encoding="utf-8")
+
+    controls, _how = kml_profile(path)
+    np.testing.assert_allclose(controls[:, 0], want, rtol=5e-3)     # 5e-3: the no-pyproj sphere
+    np.testing.assert_allclose(controls[:, 1:], np.column_stack([lon, np.full(3, lat)]))
+    spacing = controls[1, 0] - controls[0, 0]
+    ends = place_profile(controls[[0, -1], 0] + [-spacing, spacing], None, 0, controls, extend=True)
+    np.testing.assert_allclose(ends, [[lon[0] - 6e-5, lat], [lon[2] + 6e-5, lat]], atol=1e-12)
+
+
+def test_a_joint_ert_srt_pair_must_share_its_ground():
+    """The joint page checked only the x overlap, so lines a million metres
+    apart in elevation went into one inversion as one section."""
+    from PyHydroGeophysX.inversion.joint_api import validate_profile_overlap
+
+    x = np.linspace(0, 70, 36)
+    validate_profile_overlap((x, np.zeros_like(x)), (x, np.full_like(x, 2.0)))
+    with pytest.raises(ValueError):
+        validate_profile_overlap((x, np.full_like(x, -1e6)), (x, np.zeros_like(x)))
+
+
 # --------------------------------------------------------------------------
 # Inversion inputs: data errors, smoothness, electrodes, comparisons
 # --------------------------------------------------------------------------
@@ -2338,6 +2913,7 @@ def test_adtlert_forward_gives_the_same_solve_two_ways(monkeypatch, case):
     from PyHydroGeophysX.inversion.ert_mesh import build_inversion_mesh
 
     ert_inversion._enable_adtlert_float64()  # before adtlert is first imported
+    _skip_where_torch_meets_another_openmp()
     pytest.importorskip("adtlert")
     if ert_inversion._resolve_ert_engine("adtlert") != "adtlert":
         pytest.skip("the ADTLERT backend needs a CUDA GPU with cuDSS and NVRTC")
@@ -2402,12 +2978,53 @@ def test_srt_inversions_penalize_the_smoothness_they_are_given(tmp_path):
     series = TimeLapseSRTInversion(files, [0., 1.], mesh=mesh, max_iterations=1)
     series.setup()
     start = np.log(1. / np.tile(series._build_initial_velocity(), 2))
-    score, references = series._objective_terms, []
-    series._objective_terms = lambda m, reference=None: (
+    score, references = series._score, []
+    series._score = lambda m, reference=None: (
         references.append(reference) or score(m, reference))
     series.run()
     assert references and all(np.allclose(ref, start) for ref in references)
-    assert score(start, start)[1] == 0.
+    assert series._objective_terms(start, start)[1] == 0.
+
+
+def test_srt_time_lapse_normal_matrix_by_blocks_is_the_whole_one(tmp_path):
+    """spd_cholesky solves the time-lapse SRT step block by block, from
+    _normal_blocks. Those blocks have to be the normal matrix the other
+    methods assemble whole, temporal couplings at uneven intervals included."""
+    tt = pytest.importorskip("pygimli.physics.traveltime")
+    from PyHydroGeophysX.inversion.srt_time_lapse import TimeLapseSRTInversion
+    from PyHydroGeophysX.solvers.linear_solvers import block_tridiagonal_cholesky_solve
+
+    data = tt.createRAData(np.arange(0., 24., 2.))
+    offsets = np.abs(np.asarray(data["g"]) - np.asarray(data["s"])) * 2.
+    files = []
+    for k in range(3):
+        data["t"] = offsets / (1000. + 50. * k) + .001
+        files.append(str(tmp_path / f"t{k}.sgt"))
+        data.save(files[-1], "s g t")
+    mesh = tt.TravelTimeManager().createMesh(data=data, paraMaxCellSize=2., paraDepth=10.,
+                                             quality=32)
+    series = TimeLapseSRTInversion(files, [0., 1., 5.], mesh=mesh)
+    series.setup()
+    m = np.log(1. / np.tile(series._build_initial_velocity(), 3))
+    _, J, raw = series._forward_and_jacobian(m, with_raw=True)
+    lam, alpha = 30., 7.
+    whole = (J.T @ series.Wd_sq @ J + lam * series.Wm.T @ series.Wm
+             + alpha * series.Wt.T @ series.Wt).toarray()
+    n = series.n_cells
+    rows = np.cumsum([0] + [block.shape[0] for block in raw])
+    diagonal, couplings = series._normal_blocks(
+        [J[rows[k]:rows[k + 1], k * n:(k + 1) * n] for k in range(3)], lam, alpha)
+    blocks = np.zeros_like(whole)
+    for k, block in enumerate(diagonal):
+        blocks[k * n:(k + 1) * n, k * n:(k + 1) * n] = block
+    for k, coupling in enumerate(couplings):
+        blocks[(k + 1) * n:(k + 2) * n, k * n:(k + 1) * n] = np.diag(coupling)
+        blocks[k * n:(k + 1) * n, (k + 1) * n:(k + 2) * n] = np.diag(coupling)
+    np.testing.assert_allclose(blocks, whole, rtol=0., atol=1e-12 * np.abs(whole).max())
+    rhs = np.linspace(-1., 1., 3 * n)
+    np.testing.assert_allclose(
+        block_tridiagonal_cholesky_solve(diagonal, couplings, rhs).ravel(),
+        np.linalg.solve(whole, rhs), rtol=1e-9)
 
 
 def test_electrodes_at_one_position_share_a_sensor_and_keep_their_geometric_factors():
@@ -2522,6 +3139,49 @@ def test_an_electrode_file_keeps_each_measured_resistance(tmp_path):
     assert [step.sensorPosition(1).x() for step in series] == pytest.approx([2., 2.])
 
 
+def test_timelapse_abmn_union_is_filled_from_the_first_survey_with_each_row():
+    """ADTLERT's series is the union of the surveys' quadrupoles, in order of
+    first appearance. A survey's missing row takes its fields from the first
+    survey that has it, its rhoa from the median of the positive values the
+    surveys hold for it (two values: their mean), an error of 1 and r = rhoa / k."""
+    pg = pytest.importorskip("pygimli")
+    from PyHydroGeophysX.data_processing.ert_io import align_timelapse_abmn
+
+    A, B, C, D = (0, 1, 2, 3), (1, 2, 3, 4), (0, 2, 4, 5), (2, 3, 4, 5)
+
+    def survey(rows, rhoa, k):
+        data = pg.DataContainerERT()
+        for i in range(6):
+            data.createSensor(pg.Pos(float(i), 0.))
+        data.resize(len(rows))
+        for j, key in enumerate("abmn"):
+            data.set(key, pg.Vector([float(row[j]) for row in rows]))
+        data["rhoa"], data["k"], data["err"] = rhoa, k, np.full(len(rows), .02)
+        data["r"] = np.asarray(rhoa) / np.asarray(k)
+        return data
+
+    steps = align_timelapse_abmn([
+        survey([A, B, C], [10., 20., 30.], [1., 2., 3.]),
+        survey([B, C, D], [22., -1., 40.], [2.5, 3.5, 4.]),
+        survey([D, A], [50., 12.], [4.5, 1.5])])
+    for step in steps:
+        np.testing.assert_array_equal(
+            np.column_stack([np.asarray(step[key]) for key in "abmn"]), [A, B, C, D])
+    first, second, third = (np.column_stack([np.asarray(s[key], dtype=float)
+                                             for key in ("rhoa", "k", "err", "r")]) for s in steps)
+    # Survey 1 lacks D: k from survey 2, rhoa the mean of 40 and 50.
+    np.testing.assert_allclose(first[3], [45., 4., 1., 45. / 4.])
+    # Survey 2 lacks A: from survey 1, rhoa the mean of 10 and 12.
+    np.testing.assert_allclose(second[0], [11., 1., 1., 11. / 1.])
+    np.testing.assert_allclose(second[2, :3], [-1., 3.5, .02])
+    # Survey 3 lacks B (20, 22) and C (30 alone; survey 2's -1 is not a value).
+    np.testing.assert_allclose(third[1], [21., 2., 1., 21. / 2.])
+    np.testing.assert_allclose(third[2], [30., 3., 1., 30. / 3.])
+    np.testing.assert_allclose(third[[0, 3], 0], [12., 50.])
+    with pytest.raises(ValueError, match="Duplicate ABMN measurements in step 1"):
+        align_timelapse_abmn([survey([A], [1.], [1.]), survey([A, A], [1., 1.], [1., 1.])])
+
+
 @pytest.mark.parametrize("rows,expected,kept", [
     # One quadrupole twice the same way round is a stack, not a reciprocal pair.
     ([(1, 2, 3, 4, 1.00), (1, 2, 3, 4, 1.08)], [np.nan, np.nan], 2),
@@ -2625,6 +3285,50 @@ def test_profile_to_mesh_interpolation_takes_any_layer_count(layers):
     np.testing.assert_allclose(interpolate_to_mesh(values, args[0], surfaces, *args[1:]), -y)
     with pytest.raises(ValueError, match="depth_values"):
         interpolate_to_mesh(values, args[0], surfaces[:layers - 1], *args[1:])
+
+
+def test_mesh_interpolation_keeps_no_geometry_from_a_different_call():
+    """interpolate_to_mesh keeps the triangulation and nearest points of a
+    geometry for the next time step, and the gravity/magnetic map grids for
+    the next field on the same stations. A call on other points, cells or
+    layers has to triangulate afresh and give griddata's own numbers."""
+    from scipy.interpolate import griddata
+
+    from PyHydroGeophysX.core.interpolation import interpolate_to_mesh
+    from PyHydroGeophysX.data_processing.gravmag import grid_data
+
+    rng = np.random.default_rng(4)
+    distance = np.linspace(0., 50., 26)
+    surfaces = np.vstack([np.full(26, 10.), np.full(26, 4.), np.full(26, -6.)]) + np.sin(distance / 8.)
+    ID = np.vstack([np.zeros(26), np.full(26, 3.)])
+    x, y = rng.uniform(-2., 52., 400), rng.uniform(-6., 10., 400)
+    markers = np.where(y > 4., 0, 3)
+
+    def expected(values, depth, cells_y):
+        out = np.zeros(400)
+        for marker in (0, 3):
+            here = ID == marker
+            points = (np.tile(distance, (2, 1))[here], depth[:2][here])
+            cells = (x[markers == marker], cells_y[markers == marker])
+            linear = griddata(points, values[here], cells, method="linear")
+            nearest = griddata(points, values[here], cells, method="nearest")
+            out[markers == marker] = np.where(np.isnan(linear), nearest, linear)
+        return out
+
+    for step, (depth, cells_y) in enumerate([(surfaces, y), (surfaces, y), (surfaces + .7, y),
+                                             (surfaces, y - .3)]):
+        values = rng.uniform(.05, .4, (2, 26))
+        got = interpolate_to_mesh(values, distance, depth, x, cells_y, markers, ID, [0, 3])
+        np.testing.assert_array_equal(got, expected(values, depth, cells_y), err_msg=f"call {step}")
+
+    stations = rng.uniform(0., 100., (2, 300))
+    for step, (sx, sy) in enumerate([stations, stations, stations[:, ::-1], stations + 1.]):
+        values = rng.normal(size=300)
+        grid = grid_data(sx, sy, values, nx=30, ny=20)
+        cells = (grid["xx"].ravel(), grid["yy"].ravel())
+        linear = griddata((sx, sy), values, cells, method="linear")
+        want = np.where(np.isnan(linear), griddata((sx, sy), values, cells, method="nearest"), linear)
+        np.testing.assert_array_equal(grid["zz"].ravel(), want, err_msg=f"map {step}")
 
 
 @pytest.mark.parametrize("route,args,expected", [
@@ -2999,6 +3703,19 @@ def test_gpr_readers_return_the_samples_and_axes_written(tmp_path, kind, dt, spa
         pytest.approx((dt, spacing, t_start, frequency))
 
 
+@pytest.mark.parametrize("value, expected", [(6.0, 6.0), (1.0, None), (90.0, None),
+                                             (float("nan"), None), (np.full((2, 2), 6.0), None)])
+def test_gpr_header_permittivity_is_used_only_when_it_is_a_ground_value(value, expected):
+    """A DZT's header permittivity (6.0: 0.122 m/ns) sets the line's starting
+    velocity, and with it every depth; it was ignored for 0.1 m/ns. Air, water
+    and a simulated line's permittivity map are not a header value."""
+    from PyHydroGeophysX.data_processing import gpr
+
+    line = gpr.GPRProfile(np.zeros((8, 2)), 0.5, np.arange(2.0), frequency_mhz=400.0,
+                          metadata={"permittivity": value})
+    assert gpr.header_permittivity(line) == expected
+
+
 def test_gpr_migration_collapses_a_diffraction_onto_its_apex_at_the_right_velocity():
     from PyHydroGeophysX.data_processing import gpr
 
@@ -3360,6 +4077,12 @@ def test_covariance_diagonals_preserve_units_and_zero_variance(variance):
     b = propagate_petro_uncertainty([0., 0.], np.diag(diagonal), lambda v: v, n_samples=200, seed=9)
     np.testing.assert_array_equal(a["samples"], b["samples"])
     np.testing.assert_array_equal(a["samples"][:, 0], 0.)
+    # Hundreds of cells: each spreads by its own sigma, and a zero variance stays
+    # exact (an SVD of the diagonal leaked 4e-8 of other cells into it).
+    spread = np.where(np.arange(400) % 7 == 0, 0., np.linspace(variance, 1., 400))
+    many = propagate_petro_uncertainty(np.ones(400), spread, lambda v: v, n_samples=4000, seed=3)["samples"]
+    np.testing.assert_array_equal(many[:, spread == 0], 1.)
+    np.testing.assert_allclose(many[:, spread > 0].std(axis=0) / np.sqrt(spread[spread > 0]), 1., atol=.08)
     for invalid in ([0.], [-variance], [np.nan]):
         with pytest.raises(ValueError):
             linearized_posterior([[1.]], invalid, [[1.]])
@@ -3409,3 +4132,75 @@ def test_srt_pygimli_pipeline_applies_requested_regularization(tmp_path, monkeyp
     assert result["mgr"].used["lam"] == result["lambda_used"] == 73.
     assert result["mgr"].used["maxIter"] == 7
     assert result["mgr"].used["mesh"] is mesh
+
+
+def _names_read_but_never_bound(source):
+    """Module-level reads of a name the script never binds (builtins aside)."""
+    import ast
+    import builtins
+
+    bound, read = set(dir(builtins)) | {"__file__"}, set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Name):
+            (read if isinstance(node.ctx, ast.Load) else bound).add(node.id)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            bound.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
+        elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+        elif isinstance(node, ast.arg):
+            bound.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+    return read - bound
+
+
+@pytest.mark.parametrize("case", ["joint", "seismic3d", "ert_settings", "mt2d_seed"])
+def test_a_generated_walkthrough_runs_what_its_recipe_ran(tmp_path, case):
+    """The walkthrough defines every name it reads and passes the engine's settings.
+
+    The joint and seismic 3D scripts read inputs they never defined, the ERT
+    script dropped the reciprocal error model, its floor and an external
+    engine's settings, and a stochastic script drew with the function's default
+    seed instead of the recipe's.
+    """
+    from PyHydroGeophysX.workflows import WorkflowSpec, generate_walkthrough
+    from PyHydroGeophysX.workflows.models import ArtifactRef
+
+    def ref(name, **metadata):
+        path = tmp_path / "inputs" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("x")
+        return ArtifactRef.from_path(path, artifact_id=name, kind="input", base_dir=tmp_path,
+                                     metadata=metadata)
+
+    if case == "joint":
+        spec = WorkflowSpec("joint_inversion.run", inputs={"data": {"ERT": ref("ert.dat"),
+                                                                     "SRT": ref("srt.dat")}},
+                            parameters={"method_a": "ERT", "method_b": "SRT",
+                                        "strategy": "sequential_structure", "run_baseline": False})
+        expected = ['data_a = DATA_DIR / "inputs/ert.dat"', 'data_b = DATA_DIR / "inputs/srt.dat"']
+    elif case == "seismic3d":
+        line = {"name": "L1", "x0": 0.0, "y0": 0.0, "x1": 50.0, "y1": 0.0,
+                "mesh": "line_1_mesh.bms", "velocity": "line_1_velocity.npy"}
+        spec = WorkflowSpec("seismic3d.build", inputs={"line_bundle": ref("lines.npz"),
+                                                       "lines": [line], "context": {}},
+                            parameters={"threshold": 1200.0})
+        expected = ["str(LINES_DIR / line[key])", "'line_1_mesh.bms'"]
+    elif case == "ert_settings":
+        pytest.importorskip("pygimli")
+        spec = WorkflowSpec("ert.single_inversion",
+                            inputs={"data": ref("filtered_ert_data.dat", qc_filtered=True)},
+                            parameters={"instrument": "BERT", "engine": "e4d", "error_floor": 0.02,
+                                        "error_model": {"a": 0.01, "b": 0.03, "floor": 0.02},
+                                        "e4d": {"mpi_ranks": 4}})
+        expected = ["INSTRUMENT = None", "ERROR_FLOOR = 0.02", "error_model=ERROR_MODEL",
+                    "OTHER_OPTIONS = {'e4d': {'mpi_ranks': 4}}", "**OTHER_OPTIONS"]
+    else:
+        spec = WorkflowSpec("mt.invert_profile", seed=123,
+                            inputs={"transfer_functions": [ref("a.edi"), ref("b.edi")]},
+                            parameters={"modes": ["te", "tm"]})
+        expected = ["SEED = 123", "seed=SEED"]
+    source = generate_walkthrough(spec, tmp_path / "walkthrough.py").read_text(encoding="utf-8")
+    assert not _names_read_but_never_bound(source)
+    for snippet in expected:
+        assert snippet in source

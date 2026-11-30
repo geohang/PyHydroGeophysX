@@ -118,6 +118,56 @@ def test_hydro_to_ert_keeps_the_callers_layer_markers():
     assert data.size() > 0
 
 
+@pytest.mark.parametrize("n_profile, stations", [(219, 24), (220, 24), (50, 7), (24, 24), (5, 8)])
+def test_em_and_gravity_get_the_stations_asked_for(n_profile, stations):
+    from PyHydroGeophysX.Hydro_modular.hydro_to_geophysics import station_indices
+
+    idx = station_indices(n_profile, stations)
+    assert idx.size == min(stations, n_profile)
+    assert idx[0] == 0 and idx[-1] == n_profile - 1
+    assert np.all(np.diff(idx) > 0)
+
+
+def test_parflow_bundle_has_the_surface_and_the_north_first_on_its_own_grid(tmp_path):
+    # ParFlow's k = 0 is the bottom layer and j = 0 the southern row; read as
+    # they were, the section came out upside down, 1 m cells and layers.
+    from pathlib import Path
+
+    from PyHydroGeophysX.Hydro_modular.hydro_to_geophysics import extract_profile
+    from PyHydroGeophysX.model_output.hydro_bundle import parflow_to_hydro_bundle
+    from PyHydroGeophysX.model_output.parflow_output import read_pfb
+
+    src = Path(__file__).resolve().parents[1] / "examples" / "data" / "parflow" / "test2"
+    out = Path(parflow_to_hydro_bundle(src, out_dir=tmp_path))
+    mask = read_pfb(str(src / "test2.out.mask.pfb")) != 0
+    expected = np.where(mask, read_pfb(str(src / "test2.out.satur.00050.pfb"))
+                        * read_pfb(str(src / "test2.out.porosity.pfb")), np.nan)
+    np.testing.assert_allclose(np.load(out / "Watercontent.npy")[5], expected[::-1, ::-1, :])
+    top, bot = np.load(out / "top.npy"), np.load(out / "bot.npy")
+    active = mask.any(axis=0)[::-1, :]
+    np.testing.assert_allclose((top - bot[0])[active], 10.0)    # dz from the PFB header
+    assert np.isnan(bot[:, ~active]).all()
+    profile = extract_profile({}, {"hydro_data_dir": str(out), "snapshot_index": 5},
+                              [9, 23], [32, 23])
+    # 23 cells of the header's dx = 5.04 m, not 23 m.
+    assert profile["L_profile"][-1] == pytest.approx(23 * 5.041667, rel=0.01)
+
+
+def test_a_spread_longer_than_the_line_is_refused(tmp_path):
+    pytest.importorskip("pygimli")
+    from PyHydroGeophysX.Hydro_modular.hydro_to_geophysics import run_hydro_forward
+    from PyHydroGeophysX.model_output.hydro_bundle import write_hydro_bundle
+
+    n = 30
+    write_hydro_bundle(tmp_path, np.full((1, 3, n, n), 0.2), np.full((3, n, n), 0.3),
+                       np.full((n, n), 10.0), np.stack([np.full((n, n), 9.0 - k) for k in range(3)]))
+    params = {"hydro_data_dir": str(tmp_path), "output_dir": str(tmp_path / "out"),
+              "ert": {"num_electrodes": 72, "electrode_spacing": 1.0}}
+    # 71 m of electrodes on a 20 m line would sit off the end of the model.
+    with pytest.raises(ValueError, match="spread"):
+        run_hydro_forward({}, params, ["ERT"], [0, 5], [20, 5])
+
+
 @pytest.mark.parametrize("source", ["mf6", "lpf", "upw", "ss_only"])
 def test_modflow_porosity_never_substitutes_specific_storage(tmp_path, monkeypatch, source):
     flopy = pytest.importorskip("flopy")

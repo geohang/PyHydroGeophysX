@@ -738,6 +738,14 @@ the plot scales itself and the two boxes show the limits in use; ticked, the
 limits typed in are kept while you step through surveys, time steps, lines,
 slices or shots of the same quantity, so they can be compared on one scale.
 
+**Open in window**, beside the colour map of a section (the **Resistivity
+model** tab here, the velocity and water-content sections, and the sections of
+**Saved Results**), moves the section and its controls into a window of its
+own: to enlarge it, to put it on another screen, or to keep it in sight while
+you work on another page. It goes on showing whatever the page draws.
+**Back to page**, or closing the window, puts it back where it was, and the
+window opens next time where you left it.
+
 After a run, **Run records** beside the reproduction buttons opens the run's
 records: its settings (``inversion_settings.txt`` for ERT, ``run_settings.txt``
 - the run's recipe as text - for every other page and for the assistant's
@@ -1041,7 +1049,10 @@ own process instead.
      - BMS, VTK, sensor CSV, and a reusable survey/mesh configuration; with the
        E4D engine also the E4D ``.cfg``, TetGen ``.poly`` and ``.trn``.
    * - **EM Processing**
-     - Select FDEM or TDEM; load one or multiple soundings; load line geometry
+     - Select FDEM or TDEM; load one or multiple soundings, or **Use example**
+       (East River VTEM, SkyTEM, a synthetic LM+HM line or a synthetic FDEM
+       sounding, each opened from the page's defaults and its own settings);
+       load line geometry
        when available; confirm system geometry; configure the 1D Occam
        inversion; click **Run inversion**; compare Sounding, Resistivity model,
        and Inversion quality tabs. Start defaults to **auto**, which searches
@@ -1054,9 +1065,11 @@ own process instead.
        stabilizes initialization without smoothing the recovered model afterward.
      - Recovered model ``.npy``/CSV, line sections, and plan-view depth slices.
    * - **Gravity / Magnetics**
-     - Load ``x, y, value`` station data; select gravity or magnetics; inspect
-       Observed, Regional, and Residual products in **Data QC**; configure the
-       model grid and errors; click **Run 3D inversion**.
+     - Load ``x, y, value`` station data, or **Use example** for the field type;
+       select gravity or magnetics; inspect Observed, Regional, and Residual
+       products in **Data QC** (maps, or curves along the line for a single
+       line of stations); configure the model grid and errors; click **Run 3D
+       inversion**.
      - Corrected/QC data, density or susceptibility model, NPZ/VTK, and
        convergence history.
    * - **Magnetotellurics**
@@ -1098,7 +1111,9 @@ own process instead.
    * - **Hydro -> Geophysics**
      - One page, laid out like the ERT page; the line above its views always
        says what to do next. **1 Hydrologic model:** open the model-output
-       folder, or **Use example** (the MODFLOW catchment model of
+       folder (a ParFlow run folder is converted once into the project's
+       scratch folder, its top layer and northern row first, on the cell sizes
+       of its files), or **Use example** (the MODFLOW catchment model of
        ``Ex_ERT_workflow``, opened on that example's time step and line), and
        choose the time step. **2 Survey line:** click its start and end on the
        **Map**, or type the grid cells; the **Section** tab shows the ground
@@ -1480,9 +1495,19 @@ slices below the ground, placed by the electrodes' own x and y.
 
 Confirm the survey name, coordinates and coordinate reference system (CRS).
 Existing survey coordinates can be used directly. Profiles without coordinates
-can be placed using a start location and bearing, or a control-point CSV with
-``distance,x,y`` columns. Local coordinates must use the same project metre
-frame; they appear separately from geographic surveys and have no online basemap.
+can be placed using a start location and bearing, a control-point CSV with
+``distance,x,y`` columns, or a Google Earth KML or KMZ file. Local coordinates
+must use the same project metre frame; they appear separately from geographic
+surveys and have no online basemap.
+
+A KML file is read as WGS84 longitude and latitude. Placemark points with a
+distance field (``x_m``, ``distance`` or ``chainage`` in their extended data)
+are placed at that distance along the profile, in any order. A file without one
+gives its line, or its points in file order, measured along the ground from
+distance 0 at the first point. Where the section reaches past the file (shots
+beyond the last geophone, say), its ends continue straight along the first and
+last segments, by no more than the file's own length. Station surveys such as
+gravity take one KML point per station, in file order.
 
 Open **Project > Map** to show or hide layers, filter by method, rename surveys,
 and click a survey to inspect its result. The selected result has its own units
@@ -1490,8 +1515,11 @@ and colour scale. EM provides line and DOI controls; recovered grids provide
 vertical slice selection. Use **Load basemap** for optional online imagery and
 **Export map PNG…** to save the overview. Results remain accessible offline.
 
-Other methods can use **Import point product CSV…** with ``x,y,value`` columns,
-a method name and physical units. **Add available result…** also accepts session
+Other methods can use **Import point product…** with a CSV of ``x,y,value``
+columns, a method name and physical units. The same button opens a Geonics
+EM31 survey (``.G31``, or the ``.R31`` beside one). You choose apparent
+conductivity or in-phase and one dipole mode, and the readings are placed at
+their own GPS positions (:ref:`em-ground-conductivity`). **Add available result…** also accepts session
 models that include mesh or grid geometry.
 
 Plan-View Interpolation of a Slice

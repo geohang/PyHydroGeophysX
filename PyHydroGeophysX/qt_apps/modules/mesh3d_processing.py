@@ -62,6 +62,7 @@ from PyHydroGeophysX.qt_apps.qt_utils import (
     make_double_spinbox,
     merged_row,
     select_directory,
+    set_in_range,
     set_rows_enabled,
     set_rows_visible,
 )
@@ -1278,17 +1279,18 @@ class Mesh3DModule(BaseModule):
                 "z_bottom": z0, "z_top": z1}
 
     # -- preview / generate --------------------------------------------------
-    def _preview_sensors(self) -> None:
+    def _preview_sensors(self) -> str:
+        """Show the sensors the settings place; why not, or "" when they are shown."""
         try:
             cfg = self._collect_config()
             if cfg["mesh_engine"] == mesh3d_builder.E4D_ENGINE:
                 self._preview_e4d(cfg)
-                return
+                return ""
             _, sensors = mesh3d_builder.build_electrodes(cfg)
         except Exception as exc:  # noqa: BLE001
             self.log(f"Sensor preview failed: {exc}", "error")
             self._info.setText(f"Preview failed: {exc}")
-            return
+            return str(exc)
         self._sensors = sensors
         self._render_sensors(sensors, cfg)
         x, y, z = sensors["x"], sensors["y"], sensors["z"]
@@ -1297,6 +1299,7 @@ class Mesh3DModule(BaseModule):
             f"y [{y.min():.1f}, {y.max():.1f}]  z [{z.min():.2f}, {z.max():.2f}] m"
         )
         self.log(f"Previewed {len(sensors)} sensors.", "info")
+        return ""
 
     # -- the E4D layout -------------------------------------------------------
     def _preview_e4d(self, cfg: dict) -> None:
@@ -1378,6 +1381,21 @@ class Mesh3DModule(BaseModule):
             self.log(f"Could not read the E4D configuration {Path(path).name}: {exc}", "error")
             return {"status": "failed", "error": str(exc)}
         problems = layout.validate()
+        if problems:
+            # Each of these stops E4D's mesher, and a file of another kind (an
+            # E4D survey .ohm) reads as a configuration full of them: it is not
+            # taken, and the configuration in use, if any, stays.
+            name = Path(path).name
+            self._e4d_cfg_label.setText(
+                f"<span style='color:{theme.color('red')}'>{html.escape(name)} is not a usable "
+                f"E4D mesh configuration: {html.escape(' '.join(problems[:3]))}"
+                + (f" (and {len(problems) - 3} more)" if len(problems) > 3 else "") + "</span>"
+                + (f"<br>Still in use: <b>{html.escape(Path(self._e4d_config_path).name)}</b>."
+                   if self._e4d_config_path else ""))
+            self.log(f"{name} is not a usable E4D mesh configuration ({len(problems)} problem"
+                     f"{'s' if len(problems) != 1 else ''}): {problems[0]}", "error")
+            return {"status": "failed", "error": f"{name} is not a usable E4D mesh "
+                    "configuration: " + " ".join(problems[:3]), "problems": problems}
         self._e4d_config_path = str(path)
         self._e4d_clear.setEnabled(True)
         limits = ", ".join(f"zone {z.index}: " + ("unconstrained" if z.max_volume >= 1e11
@@ -1387,16 +1405,14 @@ class Mesh3DModule(BaseModule):
             f"<b>{Path(path).name}</b>: {len(layout.points)} control points, "
             f"{len(layout.boundaries)} internal boundaries, {len(layout.zones)} zones "
             f"({limits}); bottom at {layout.bottom:g} m. It sets the electrodes, the domain "
-            "and the element sizes, so steps 1, 3 and 4 are not used."
-            + (f"<br><span style='color:{theme.color('red')}'>{' '.join(problems)}</span>" if problems else ""))
+            "and the element sizes, so steps 1, 3 and 4 are not used.")
         self._mesh_engine.setCurrentText(mesh3d_builder.E4D_ENGINE)
         # Also when the engine already was E4D, which emits no change.
         self._update_visibility()
-        self.log(f"Loaded the E4D mesh configuration {Path(path).name}.",
-                 "warn" if problems else "success")
+        self.log(f"Loaded the E4D mesh configuration {Path(path).name}.", "success")
         return {"status": "ok", "control_points": len(layout.points),
                 "internal_boundaries": len(layout.boundaries),
-                "zones": [z.index for z in layout.zones], "problems": problems}
+                "zones": [z.index for z in layout.zones], "problems": []}
 
     def _clear_e4d_config(self) -> None:
         self._e4d_config_path = ""
@@ -1457,6 +1473,8 @@ class Mesh3DModule(BaseModule):
                 and not cfg.get("e4d_config_path")):
             self.log("Load a sensor file in step 1 before generating the mesh.", "warn")
             self._info.setText("Load a sensor file in step 1 first.")
+            return
+        if not self._mesh_size_allowed(cfg):
             return
         try:
             run = self.begin_persisted_run("mesh3d.build", "mesh3d.build")
@@ -1527,6 +1545,42 @@ class Mesh3DModule(BaseModule):
         worker.start()
         self._stop.attach(worker, "mesh3d.build")
 
+    #: Cells a mesh takes per sensor, the most measured over the engines
+    #: (48, 96 and 160 sensors gave 277-326), and the most this page builds.
+    _CELLS_PER_SENSOR = 330
+    _MAX_CELLS = 1_000_000
+
+    def _mesh_size_allowed(self, cfg: dict) -> bool:
+        """Refuse a mesh too large to build here, and say what a forward on it needs.
+
+        A 200 x 200 grid (40,000 sensors) went ahead to a mesh of some 13
+        million cells. A loaded E4D configuration, or a layout that cannot be
+        counted, is let through: its own reader says what is wrong.
+        """
+        if cfg.get("e4d_config_path"):
+            return True
+        try:
+            _, electrodes = mesh3d_builder.build_electrodes(cfg, create_directory=False)
+        except Exception:  # noqa: BLE001 - the build reports it
+            return True
+        cells = self._CELLS_PER_SENSOR * len(electrodes)
+        if cells > self._MAX_CELLS:
+            message = (f"{len(electrodes):,} sensors would make a mesh of about {cells:,} "
+                       f"cells, more than this page builds ({self._MAX_CELLS:,}). Use fewer "
+                       "sensors or a wider spacing.")
+            self.log(message, "error")
+            self._info.setText(message)
+            return False
+        from PyHydroGeophysX.forward.ert3d import forward_plan
+
+        try:
+            forward_plan(cells)
+        except ValueError:
+            self.log(f"{len(electrodes):,} sensors: a mesh of about {cells:,} cells. It can be "
+                     "built and exported, but a 3D ERT forward on it would not fit in the "
+                     "memory free now.", "warn")
+        return True
+
     def _on_mesh_workflow_ok(self, cfg: dict, result: WorkflowRunResult) -> None:
         try:
             self._on_mesh_generated(cfg, result.legacy_payload())
@@ -1542,6 +1596,25 @@ class Mesh3DModule(BaseModule):
     def _on_mesh_generated(self, cfg: dict, res: dict) -> None:
         mesh = res.get("mesh")
         sensors = res.get("electrodes")
+        outputs = dict(res.get("outputs") or {})
+        if mesh is None and outputs.get("bms"):
+            # Built and saved, but not handed back from the workflow process
+            # (the log says why): the saved file is the same mesh.
+            from PyHydroGeophysX.core.mesh_serialization import load_mesh_artifact
+
+            bms = Path(outputs["bms"])
+            structure = outputs.get("mesh_structure") or bms.with_name(bms.name + ".structure.json")
+            try:
+                mesh = load_mesh_artifact(bms, structure, neighbours=False)
+                self.log(f"Read the mesh from the saved {bms.name}.", "info")
+            except Exception as exc:  # noqa: BLE001 - said below
+                self.log(f"Could not read the saved mesh {bms.name}: {exc}", "warn")
+        if mesh is None or sensors is None:
+            missing = "mesh" if mesh is None else "sensor table"
+            self.log(f"The mesh was built, but its {missing} did not come back to the page; "
+                     "the log above says why.", "error")
+            self._info.setText(f"Generation finished without a {missing} to show.")
+            return
         self._mesh = mesh
         self._sensors = sensors
         # The zones this mesh was built with: drawn by the cells they took, and
@@ -1560,7 +1633,6 @@ class Mesh3DModule(BaseModule):
         summary = mesh3d_builder.mesh_summary(mesh)
         self._render_mesh(mesh, sensors)
         # save selected outputs
-        outputs = dict(res.get("outputs") or {})
         if not outputs:
             try:
                 outputs = mesh3d_builder.save_outputs(
@@ -1755,7 +1827,8 @@ class Mesh3DModule(BaseModule):
         self.report_result({"ert3d_forward": result})
         vtk = result.get("vtk")
         if vtk:
-            self.load_view_file(vtk)
+            # The forward's resistivity on the page's own mesh: the mesh stays.
+            self.load_view_file(vtk, keep_mesh=True)
 
     def _on_ert_forward_failed(self, message: str) -> None:
         self.fail_persisted_run(message, "ert3d.forward")
@@ -1886,7 +1959,7 @@ class Mesh3DModule(BaseModule):
         if not path:
             return
         try:
-            mesh = self._pv.read(path)
+            mesh = self._read_view_mesh(path)
             self._plotter.clear()
             self._zone_view = None          # an unrelated volume: no zones drawn over it
             cmap = self._colormap.set_target(cmaps.MODEL3D, "viridis")
@@ -1899,23 +1972,38 @@ class Mesh3DModule(BaseModule):
         except Exception as exc:  # noqa: BLE001
             self.log(f"Failed to load mesh '{Path(path).name}': {exc}", "error")
 
-    def load_view_file(self, path: str) -> None:
+    def _read_view_mesh(self, path: str):
+        """A file as a PyVista mesh; PyGIMLi's ``.bms``, which PyVista cannot read, through VTK."""
+        if Path(path).suffix.lower() != ".bms":
+            return self._pv.read(str(path))
+        import tempfile
+
+        from PyHydroGeophysX.core.mesh_serialization import read_bms
+
+        vtk = Path(tempfile.mkdtemp()) / f"{Path(path).stem}.vtk"
+        read_bms(path).exportVTK(str(vtk))
+        return self._pv.read(str(vtk))
+
+    def load_view_file(self, path: str, keep_mesh: bool = False) -> str:
         """Load and display a mesh / 3D volume file (e.g. a seismic 3D model).
 
         Called by the main window when another module asks to view its output in
         the 3D viewer. Picks a sensible cell/point scalar (Velocity, Marker, …).
+        ``keep_mesh`` keeps the page's generated mesh, for a view of a result on
+        it (the 3D forward), so the mesh can be run again or handed on.
+        Returns why it could not be shown, or "".
         """
         p = Path(path)
         if not p.exists():
             self.log(f"File to view not found: {p}", "warn")
-            return
+            return f"File to view not found: {p}"
         if self._plotter is None or self._pv is None:
             self.log(f"3D viewer unavailable; '{p.name}' was produced but cannot be "
                      f"shown here ({_INSTALL_MESSAGE}).", "warn")
             self._info.setText(f"3D viewer unavailable. File ready at:<br><code>{p}</code>")
-            return
+            return "The 3D viewer is unavailable."
         try:
-            mesh = self._pv.read(str(p))
+            mesh = self._read_view_mesh(str(p))
             scalars = None
             for key in ("Velocity", "velocity", "resistivity", "Resistivity", "Marker", "marker",
                         "Elevation", "Attribute"):
@@ -1940,14 +2028,17 @@ class Mesh3DModule(BaseModule):
             # A second repaint after pending resize/expose events prevents the
             # previous module's framebuffer from showing through QtInteractor.
             QTimer.singleShot(0, self._refresh_plotter)
-            self._mesh = None  # this is a pyvista object, not a pygimli mesh
-            self._set_mesh_file("")
+            if not keep_mesh:
+                self._mesh = None  # this is a pyvista object, not a pygimli mesh
+                self._set_mesh_file("")
             self._info.setText(
                 f"Viewing <b>{p.name}</b>  ·  {getattr(mesh, 'n_points', 0)} points"
                 + (f"  ·  scalar: {scalars}" if scalars else ""))
             self.log(f"Loaded {p.name} into the 3D viewer (scalar: {scalars}).", "success")
+            return ""
         except Exception as exc:  # noqa: BLE001
             self.log(f"Failed to display '{p.name}': {exc}", "error")
+            return f"Could not display {p.name}: {exc}"
 
     def _toggle_clip(self) -> None:
         if self._plotter is None or self._mesh is None:
@@ -2131,7 +2222,9 @@ class Mesh3DModule(BaseModule):
         return {"status": "started", "message": f"Reading {p.name}; ask for status shortly."}
 
     def _agent_preview_sensors(self) -> Dict[str, Any]:
-        self._preview_sensors()
+        problem = self._preview_sensors()
+        if problem:
+            return {"status": "failed", "error": problem}
         return {"status": "ok",
                 "sensors": int(len(self._sensors)) if self._sensors is not None else 0}
 
@@ -2162,7 +2255,9 @@ class Mesh3DModule(BaseModule):
         p = Path(str(path))
         if not p.exists():
             return {"status": "failed", "error": f"File not found: {p}"}
-        self.load_view_file(str(p))
+        problem = self.load_view_file(str(p))
+        if problem:
+            return {"status": "failed", "error": problem}
         return {"status": "ok", "viewing": str(p)}
 
     def _agent_set_params(self, params: Any) -> Dict[str, Any]:
@@ -2180,51 +2275,51 @@ class Mesh3DModule(BaseModule):
             "array_type": lambda v: set_combo(self._array_type, v),
             "mesh_engine": lambda v: set_combo(self._mesh_engine, v),
             "topo_type": lambda v: set_combo(self._topo_type, v),
-            "nx": lambda v: self._nx.setValue(int(v)),
-            "ny": lambda v: self._ny.setValue(int(v)),
-            "dx": lambda v: self._dx.setValue(float(v)),
-            "dy": lambda v: self._dy.setValue(float(v)),
-            "x_offset": lambda v: self._x_offset.setValue(float(v)),
-            "y_offset": lambda v: self._y_offset.setValue(float(v)),
-            "box_length": lambda v: self._box_length.setValue(float(v)),
-            "box_width": lambda v: self._box_width.setValue(float(v)),
-            "box_height": lambda v: self._box_height.setValue(float(v)),
-            "z_flat": lambda v: self._z_flat.setValue(float(v)),
-            "z_base": lambda v: self._z_base.setValue(float(v)),
-            "tilt_x": lambda v: self._tilt_x.setValue(float(v)),
-            "tilt_y": lambda v: self._tilt_y.setValue(float(v)),
-            "hill_base": lambda v: self._hill_base.setValue(float(v)),
-            "hill_amp": lambda v: self._hill_amp.setValue(float(v)),
-            "hill_sigma": lambda v: self._hill_sigma.setValue(float(v)),
-            "hill_cx": lambda v: self._hill_cx.setValue(float(v)),
-            "hill_cy": lambda v: self._hill_cy.setValue(float(v)),
+            "nx": lambda v: set_in_range(self._nx, v, int),
+            "ny": lambda v: set_in_range(self._ny, v, int),
+            "dx": lambda v: set_in_range(self._dx, v),
+            "dy": lambda v: set_in_range(self._dy, v),
+            "x_offset": lambda v: set_in_range(self._x_offset, v),
+            "y_offset": lambda v: set_in_range(self._y_offset, v),
+            "box_length": lambda v: set_in_range(self._box_length, v),
+            "box_width": lambda v: set_in_range(self._box_width, v),
+            "box_height": lambda v: set_in_range(self._box_height, v),
+            "z_flat": lambda v: set_in_range(self._z_flat, v),
+            "z_base": lambda v: set_in_range(self._z_base, v),
+            "tilt_x": lambda v: set_in_range(self._tilt_x, v),
+            "tilt_y": lambda v: set_in_range(self._tilt_y, v),
+            "hill_base": lambda v: set_in_range(self._hill_base, v),
+            "hill_amp": lambda v: set_in_range(self._hill_amp, v),
+            "hill_sigma": lambda v: set_in_range(self._hill_sigma, v),
+            "hill_cx": lambda v: set_in_range(self._hill_cx, v),
+            "hill_cy": lambda v: set_in_range(self._hill_cy, v),
             "topo_expr": lambda v: self._topo_expr.setText(str(v)),
-            "elec_refine": lambda v: self._elec_refine.setValue(float(v)),
-            "attractor": lambda v: self._attractor.setValue(float(v)),
-            "bound_refine": lambda v: self._bound_refine.setValue(float(v)),
-            "para_depth": lambda v: self._para_depth.setValue(float(v)),
-            "dz_fine": lambda v: self._dz_fine.setValue(float(v)),
-            "dz_coarse": lambda v: self._dz_coarse.setValue(float(v)),
-            "bound_ext": lambda v: self._bound_ext.setValue(float(v)),
-            "outer_spreads": lambda v: self._outer.setValue(float(v)),
+            "elec_refine": lambda v: set_in_range(self._elec_refine, v),
+            "attractor": lambda v: set_in_range(self._attractor, v),
+            "bound_refine": lambda v: set_in_range(self._bound_refine, v),
+            "para_depth": lambda v: set_in_range(self._para_depth, v),
+            "dz_fine": lambda v: set_in_range(self._dz_fine, v),
+            "dz_coarse": lambda v: set_in_range(self._dz_coarse, v),
+            "bound_ext": lambda v: set_in_range(self._bound_ext, v),
+            "outer_spreads": lambda v: set_in_range(self._outer, v),
             "single_region": lambda v: self._single_region.setChecked(bool(v)),
-            "bh_x": lambda v: self._bh_x.setValue(float(v)),
-            "bh_y": lambda v: self._bh_y.setValue(float(v)),
-            "bh_z_start": lambda v: self._bh_z_start.setValue(float(v)),
-            "bh_z_end": lambda v: self._bh_z_end.setValue(float(v)),
-            "bh_n": lambda v: self._bh_n.setValue(int(v)),
+            "bh_x": lambda v: set_in_range(self._bh_x, v),
+            "bh_y": lambda v: set_in_range(self._bh_y, v),
+            "bh_z_start": lambda v: set_in_range(self._bh_z_start, v),
+            "bh_z_end": lambda v: set_in_range(self._bh_z_end, v),
+            "bh_n": lambda v: set_in_range(self._bh_n, v, int),
             "mesh_name": lambda v: self._mesh_name.setText(str(v)),
             "fmt_bms": lambda v: self._fmt_bms.setChecked(bool(v)),
             "fmt_vtk": lambda v: self._fmt_vtk.setChecked(bool(v)),
             "fmt_csv": lambda v: self._fmt_csv.setChecked(bool(v)),
-            "e4d_fine_padding": lambda v: self._e4d_pad.setValue(float(v)),
-            "e4d_fine_depth_padding": lambda v: self._e4d_depth_pad.setValue(float(v)),
-            "e4d_fine_volume": lambda v: self._e4d_fine_vol.setValue(float(v)),
-            "e4d_outer_distance": lambda v: self._e4d_outer.setValue(float(v)),
-            "e4d_bottom_depth": lambda v: self._e4d_bottom.setValue(float(v)),
-            "e4d_quality": lambda v: self._e4d_quality.setValue(float(v)),
-            "e4d_refine_offset": lambda v: self._e4d_refine.setValue(float(v)),
-            "e4d_conductivity": lambda v: self._e4d_sigma.setValue(float(v)),
+            "e4d_fine_padding": lambda v: set_in_range(self._e4d_pad, v),
+            "e4d_fine_depth_padding": lambda v: set_in_range(self._e4d_depth_pad, v),
+            "e4d_fine_volume": lambda v: set_in_range(self._e4d_fine_vol, v),
+            "e4d_outer_distance": lambda v: set_in_range(self._e4d_outer, v),
+            "e4d_bottom_depth": lambda v: set_in_range(self._e4d_bottom, v),
+            "e4d_quality": lambda v: set_in_range(self._e4d_quality, v),
+            "e4d_refine_offset": lambda v: set_in_range(self._e4d_refine, v),
+            "e4d_conductivity": lambda v: set_in_range(self._e4d_sigma, v),
             "e4d_mesher": lambda v: self._e4d_mesher.setCurrentIndex(
                 ["auto", "tetgen", "gmsh"].index(str(v).strip().lower())),
             "e4d_tetgen": lambda v: self._e4d_tetgen.setText(str(v)),

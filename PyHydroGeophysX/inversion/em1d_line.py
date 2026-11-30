@@ -38,6 +38,7 @@ from PyHydroGeophysX.inversion.em1d import (
     fdem_invert,
     tdem_invert,
     tdem_joint_invert,
+    validate_inversion_settings,
 )
 
 LogFn = Callable[[str], None]
@@ -407,7 +408,8 @@ def calibrate_to_reference(path: str, method: str, geom: Dict[str, Any], inv: Di
             ks.append(10.0 ** float((np.log10(pred[m]) - np.log10(obs[m])).mean()))
     if not ks:
         return current
-    k = float(np.clip(np.exp(np.mean(np.log(ks))), 1e-4, 1e4))
+    # Normalised airborne amplitudes need scales near 1e-6; 1e-4 used to clip them.
+    k = float(np.clip(np.exp(np.mean(np.log(ks))), 1e-12, 1e12))
     log(f"Reference calibration to a half-space at {ref:.0f} ohm-m: data_scale = {k:.4g}.")
     return k
 
@@ -774,6 +776,10 @@ def invert_line(path: str, method: str, geom: Dict[str, Any], inv: Dict[str, Any
     )
     options = sounding_options(geom)
     head = load_sounding(path, method, sounding=0, moment=moment, **options)
+    # Once for the whole line: the per-station solves check again, but a
+    # station that fails is only logged, so the line would end with every
+    # station failed and the reason in the log.
+    validate_inversion_settings(inv, method=method, data=head)
     joint = method == "TDEM" and bool(head.get("moments"))
     invert = (
         fdem_invert if method == "FDEM"
@@ -830,6 +836,19 @@ def invert_line(path: str, method: str, geom: Dict[str, Any], inv: Dict[str, Any
     geometries: List[Dict[str, Any]] = [geom] * n_pos
     per_sounding_outliers: Dict[int, Dict[str, Any]] = {}
     per_sounding_robust: Dict[int, Dict[str, Any]] = {}
+    # The gates each per-sounding fit kept, so its sensitivity is read from
+    # the data it was actually fitted to.
+    fit_masks: Dict[int, np.ndarray] = {}
+
+    def record_fit(s: int, result: Dict[str, Any]) -> None:
+        """Keep what a per-sounding fit reports besides its model and misfit."""
+        if result.get("fit_mask") is not None:
+            fit_masks[s] = np.asarray(result["fit_mask"], dtype=bool).ravel()
+        if result.get("outliers", {}).get("enabled"):
+            per_sounding_outliers[s] = dict(result["outliers"])
+        if result.get("robust", {}).get("enabled"):
+            per_sounding_robust[s] = result["robust"]
+
     # Which stations a solve actually fitted, and why each other one was not.
     # A station that failed keeps a starting or interpolated model in the
     # arrays below so the coupled solvers have a node there; without this it
@@ -919,10 +938,7 @@ def invert_line(path: str, method: str, geom: Dict[str, Any], inv: Dict[str, Any
         fitted[s] = True
         chi2_list.append(float(result.get("chi2", np.nan)))
         data_count_list.append(int(result.get("n_data", 0)))
-        if bool(result.get("outliers", {}).get("enabled", False)):
-            per_sounding_outliers[s] = dict(result["outliers"])
-        if result.get("robust", {}).get("enabled"):
-            per_sounding_robust[s] = result["robust"]
+        record_fit(s, result)
         log(f"  sounding {s + 1}/{n_pos}: chi2={result.get('chi2', float('nan')):.3f}")
 
     embedded_positions = np.asarray(head.get("positions", []), dtype=float).ravel()
@@ -1079,10 +1095,7 @@ def invert_line(path: str, method: str, geom: Dict[str, Any], inv: Dict[str, Any
                 surface_models[s] = fit["resistivity"]
                 fitted[s] = True
                 chi2_list[s], data_count_list[s] = float(fit["chi2"]), int(fit["n_data"])
-                if fit.get("robust", {}).get("enabled"):
-                    per_sounding_robust[s] = fit["robust"]
-                if fit.get("outliers", {}).get("enabled"):
-                    per_sounding_outliers[s] = fit["outliers"]
+                record_fit(s, fit)
 
     # LCI keeps model nodes even where the local gate set is too sparse for the
     # SimPEG time spline. Seed those nodes by log-resistivity interpolation along
@@ -1171,10 +1184,7 @@ def invert_line(path: str, method: str, geom: Dict[str, Any], inv: Dict[str, Any
                     failures.pop(s, None)
                     chi2_list[s] = float(result.get("chi2", np.nan))
                     data_count_list[s] = int(result.get("n_data", 0))
-                    if bool(result.get("outliers", {}).get("enabled", False)):
-                        per_sounding_outliers[s] = dict(result["outliers"])
-                    if result.get("robust", {}).get("enabled"):
-                        per_sounding_robust[s] = result["robust"]
+                    record_fit(s, result)
                     log(f"  sounding {s + 1}/{n_pos}: "
                         f"chi2={result.get('chi2', float('nan')):.3f}")
                 except Exception as exc:  # noqa: BLE001
@@ -1451,10 +1461,7 @@ def invert_line(path: str, method: str, geom: Dict[str, Any], inv: Dict[str, Any
                     failures.pop(s, None)
                     chi2_list[s] = float(result.get("chi2", np.nan))
                     data_count_list[s] = int(result.get("n_data", 0))
-                    if bool(result.get("outliers", {}).get("enabled", False)):
-                        per_sounding_outliers[s] = dict(result["outliers"])
-                    if result.get("robust", {}).get("enabled"):
-                        per_sounding_robust[s] = result["robust"]
+                    record_fit(s, result)
                 except Exception as exc:  # noqa: BLE001
                     if not fitted[s]:
                         # The previous model is only where it started.
@@ -1534,6 +1541,26 @@ def invert_line(path: str, method: str, geom: Dict[str, Any], inv: Dict[str, Any
         doi_blocks.pop(s, None)
     n_inverted = n_pos - len(failed)
 
+    # Independent and sequential fits leave no block behind. Build one for each
+    # fitted station from the gates it was fitted to, so its depth of
+    # investigation comes from the same cumulated sensitivity as a coupled
+    # solve's, not from the diffusion-depth rule below.
+    unblocked = [s for s in range(n_pos)
+                 if fitted[s] and s not in doi_blocks and datasets[s] is not None]
+    if unblocked:
+        from PyHydroGeophysX.inversion.em1d import build_sounding_block
+        from PyHydroGeophysX.inversion.em1d_lci import mask_sounding_block
+        for s in unblocked:
+            try:
+                block = build_sounding_block(datasets[s], geometries[s], station_inv(s), method,
+                                             position=float(pos_lci[s]), line=int(line_numbers[s]))
+                keep = fit_masks.get(s)
+                if keep is not None and keep.size == block.dobs.size and not keep.all():
+                    block = mask_sounding_block(block, keep)
+                doi_blocks[s] = block
+            except Exception as exc:  # noqa: BLE001 - that station keeps the rule of thumb
+                log(f"  Sensitivity unavailable at sounding {s + 1}: {exc}")
+
     # How far down the data still constrain each sounding, and what to hide.
     #
     # Where the analytic Jacobian is available the reach comes from the cumulated
@@ -1583,6 +1610,10 @@ def invert_line(path: str, method: str, geom: Dict[str, Any], inv: Dict[str, Any
             doi[s] = doi_factor * math.sqrt(2.0 * last_time * rho_ref / mu0)
         elif method == "FDEM" and f_ref:
             doi[s] = doi_factor * 503.0 * math.sqrt(rho_ref / f_ref)
+        # The rule grows with the square root of the resistivity, so a railed
+        # model gave kilometres; there is no model below the grid's base to
+        # have a depth of investigation in.
+        doi[s] = min(doi[s], float(depth_edges[-1]))
 
     # A cell stuck at the resistivity bound is a railed, meaningless value
     # whatever the sensitivity says, so that mask is applied either way.

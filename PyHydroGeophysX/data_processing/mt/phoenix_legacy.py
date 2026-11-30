@@ -216,7 +216,7 @@ def read_phoenix_legacy(path: Any, *, bands: Optional[Iterable[str]] = None,
 
         run_notes = notes + ([f"{saturated} records flagged saturated"] if saturated else [])
         found = assemble_runs(
-            pieces, rate, make_channel, station=str(table.get("SITE", stem.name)),
+            pieces, rate, make_channel, station=str(table.get("SITE") or stem.name),
             latitude=_degrees(table.get("LATG", "")), longitude=_degrees(table.get("LNGG", "")),
             elevation=float(table.get("ELEV", float("nan"))), declination=float(table.get("DECL", 0.0)),
             instrument=f"Phoenix {table.get('HW', 'MTU-5')}", serial=str(table.get("SNUM", "")),

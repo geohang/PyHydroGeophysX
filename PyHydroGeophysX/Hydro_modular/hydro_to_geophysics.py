@@ -25,6 +25,7 @@ import numpy as np
 from PyHydroGeophysX.data_processing import table_io as io_utils
 from PyHydroGeophysX._internal.optional_dependencies import BackendUnavailable
 from PyHydroGeophysX._internal.utils import noop as _noop, utc_now as _utc_now
+from PyHydroGeophysX.model_output.hydro_bundle import read_cell_size
 
 LogFn = Callable[[str], None]
 
@@ -138,7 +139,8 @@ def extract_profile(
     num_points = int(params.get("num_samples", 220))
     log(f"Building profile {p1} -> {p2} with {num_points} samples")
 
-    sampled = sample_profile(water_content_3d, porosity_3d, top, bot, p1, p2, num_points)
+    sampled = sample_profile(water_content_3d, porosity_3d, top, bot, p1, p2, num_points,
+                             cell_size=read_cell_size(data_dir))
 
     return {
         "interpolator": sampled["interpolator"],
@@ -229,6 +231,58 @@ def build_survey_config(
     return config
 
 
+def spread_problem(count: int, spacing: float, l_max: float, sensors: str) -> str:
+    """Why a spread of ``count`` ``sensors`` cannot go on the line, or "" when it fits.
+
+    A spread longer than the line would put sensors off the end of the model,
+    where the forward run would make up their readings.
+
+    >>> spread_problem(72, 1.0, 23.0, "electrodes")
+    'The spread is 71 m, longer than the 23 m line: use fewer or closer electrodes.'
+    >>> spread_problem(24, 1.0, 23.0, "geophones")
+    ''
+    """
+    span = max(0.0, (int(count) - 1) * float(spacing))
+    if span <= float(l_max):
+        return ""
+    return (f"The spread is {span:.0f} m, longer than the {float(l_max):.0f} m line: "
+            f"use fewer or closer {sensors}.")
+
+
+def spread_problems(methods: Sequence[str], params: Dict[str, Any], l_max: float) -> List[str]:
+    """The chosen ERT and SRT spreads that do not fit the line, each as "METHOD: why"."""
+    problems = []
+    for method, cfg, count_key, spacing_key, sensors in (
+            ("ERT", params.get("ert", {}), "num_electrodes", "electrode_spacing", "electrodes"),
+            ("SRT", params.get("srt", {}), "num_sensors", "sensor_spacing", "geophones")):
+        problem = (spread_problem(cfg.get(count_key, 72), cfg.get(spacing_key, 1.0),
+                                  l_max, sensors) if method in methods else "")
+        if problem:
+            problems.append(f"{method}: {problem}")
+    return problems
+
+
+def range_problem(methods: Sequence[str], params: Dict[str, Any]) -> str:
+    """Why a chosen EM survey's times or frequencies cannot run, or "" when they can.
+
+    A first time after the last (or a lowest frequency above the highest) was
+    simulated and saved in descending order without a word.
+
+    >>> range_problem(["TDEM"], {"tdem": {"t_min_s": 5e-3, "t_max_s": 1e-5}})
+    'TDEM: the first time (0.005 s) must be before the last (1e-05 s).'
+    >>> range_problem(["ERT"], {"tdem": {"t_min_s": 5e-3, "t_max_s": 1e-5}})
+    ''
+    """
+    tdem, fdem = params.get("tdem") or {}, params.get("fdem") or {}
+    if "TDEM" in methods and float(tdem.get("t_min_s", 0)) >= float(tdem.get("t_max_s", 1)):
+        return (f"TDEM: the first time ({float(tdem['t_min_s']):g} s) must be before the "
+                f"last ({float(tdem['t_max_s']):g} s).")
+    if "FDEM" in methods and float(fdem.get("f_min_hz", 0)) >= float(fdem.get("f_max_hz", 1)):
+        return (f"FDEM: the lowest frequency ({float(fdem['f_min_hz']):g} Hz) must be below "
+                f"the highest ({float(fdem['f_max_hz']):g} Hz).")
+    return ""
+
+
 def _fit_array_start(start: float, spacing: float, count: int, l_max: float) -> float:
     """Clamp the survey start so the whole array stays on the profile."""
     span = max(0.0, (count - 1) * spacing)
@@ -248,9 +302,23 @@ def sensor_positions(start: float, spacing: float, count: int, l_max: float) -> 
 
 
 def station_indices(n_profile: int, stations: int) -> np.ndarray:
-    """The profile samples the EM and gravity stations sit on, both ends included."""
-    step = max(1, int(n_profile) // max(1, int(stations)))
-    return np.unique(np.r_[np.arange(0, int(n_profile), step), int(n_profile) - 1])
+    """The profile samples the EM and gravity stations sit on, both ends included.
+
+    Exactly ``stations`` of them, evenly spread, or every sample when the
+    profile has fewer. A whole-number step plus the last sample gave 26
+    stations for 24 on a 219-sample line.
+
+    >>> station_indices(219, 24).size
+    24
+    >>> station_indices(10, 4).tolist()
+    [0, 3, 6, 9]
+    >>> station_indices(5, 8).tolist()
+    [0, 1, 2, 3, 4]
+    """
+    n, count = int(n_profile), max(1, int(stations))
+    if count >= n:
+        return np.arange(n)
+    return np.unique(np.round(np.linspace(0, n - 1, count)).astype(int))
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +385,12 @@ def run_hydro_forward(
     wc_profile = profile["water_content_profile"]
     por_profile = profile["porosity_profile"]
     n_layers, n_profile = wc_profile.shape
+    problems = spread_problems(methods, params, float(L_profile[-1]))
+    if problems:
+        raise ValueError(problems[0])
+    problem = range_problem(methods, params)
+    if problem:
+        raise ValueError(problem)
 
     out_dir = _output_root(context, params)
     figure_paths: List[str] = []
@@ -352,6 +426,9 @@ def run_hydro_forward(
                                quality=float(mesh_cfg.get("quality", 32)),
                                area=float(mesh_cfg.get("area", 1.0)))
     mesh, mesh_markers = built["mesh"], built["mesh_markers"]
+    if built["coarsened"] > 1.0:
+        log(f"The section is large: its cells were made {built['coarsened']:.1f} times larger, "
+            f"to {mesh.cellCount():,} cells, so the forward runs fit in memory")
     wc_mesh, porosity_mesh = built["water_content"], built["porosity"]
     layer_markers, layer_idx = built["layer_markers"], built["layer_idx"]
     l_max = float(L_profile[-1])

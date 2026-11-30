@@ -610,13 +610,22 @@ class SRTInversion(InversionBase):
         if verbose:
             print("SRTInversion note: reported chi2 below is evaluated at the start of each iteration (pre-update).")
             print("PyGIMLi inv.iter chi2 is reported after oneStep update.")
+        # The travel times of the current model, once known: the line search
+        # solved them for the trial it accepted, so the next iteration needs
+        # only the Jacobian, which a Dijkstra operator builds from the slowness
+        # alone. ``jacobian_at_m``: the operator holds the current model's.
+        pred_m: Optional[np.ndarray] = None
+        jacobian_at_m = False
         for iteration in range(int(self.parameters["max_iterations"])):
             if verbose:
                 print(f"-------------------Iteration: {iteration} ---------------------------")
             slowness = np.exp(m)
-            t_pred = self._to_col(np.asarray(self.fop.response(pg.Vector(slowness)), dtype=float))
+            if pred_m is None:
+                pred_m = self._to_col(np.asarray(self.fop.response(pg.Vector(slowness)), dtype=float))
+            t_pred = pred_m
 
             self.fop.createJacobian(pg.Vector(slowness))
+            jacobian_at_m = True
             J = self._jacobian_to_numpy(self.fop.jacobian())
             if J.ndim == 1:
                 J = J.reshape(-1, 1)
@@ -694,7 +703,7 @@ class SRTInversion(InversionBase):
             # the goal would lie above f(m) and pass steps that do not lower
             # the objective. The best trial that did lower it is kept for the
             # case where none meets the test.
-            best_m, best_obj, best_step = None, current_obj, 0.0
+            best_m, best_obj, best_step, best_pred = None, current_obj, 0.0, None
 
             for _ in range(int(self.parameters.get("line_search_maxiter", 12))):
                 m_trial = np.clip(self._to_col(m) + step * dm, min_m, max_m).ravel()
@@ -709,12 +718,12 @@ class SRTInversion(InversionBase):
                 obj_trial = phi_d_trial + lam * phi_m_trial
                 armijo = current_obj + float(self.parameters.get("line_search_c", 1e-4)) * step * directional
                 if obj_trial < best_obj:
-                    best_m, best_obj, best_step = m_trial, obj_trial, step
+                    best_m, best_obj, best_step, best_pred = m_trial, obj_trial, step, t_trial
 
                 # 'obj_trial < current_obj' only matters when dm . g >= 0 (an
                 # inexact solve), where the Armijo goal alone admits an increase.
                 if obj_trial <= armijo and obj_trial < current_obj:
-                    m = m_trial
+                    m, pred_m, jacobian_at_m = m_trial, t_trial, False
                     accepted = True
                     accepted_step = step
                     break
@@ -727,8 +736,11 @@ class SRTInversion(InversionBase):
                 # Never step uphill: keep the best trial that lowered the
                 # objective, or stay.
                 if best_m is not None:
-                    m = best_m
+                    m, pred_m = best_m, best_pred
                 accepted_step = best_step
+            # The trials have been solved on the operator since its Jacobian
+            # was built, so the coverage does not take that one on trust.
+            jacobian_at_m = False
 
             if verbose:
                 print(f"accepted_step: {accepted_step:.6f}")
@@ -739,7 +751,9 @@ class SRTInversion(InversionBase):
 
         final_velocity = np.exp(-m)
         final_slowness = np.exp(m)
-        final_pred = np.asarray(self.fop.response(pg.Vector(final_slowness)), dtype=float).ravel()
+        if pred_m is None:
+            pred_m = np.asarray(self.fop.response(pg.Vector(final_slowness)), dtype=float)
+        final_pred = np.asarray(pred_m, dtype=float).ravel()
 
         # Every chi2 recorded in the loop is pre-update, so when the loop ends by
         # exhausting its iterations the last entry describes the model from before
@@ -754,7 +768,9 @@ class SRTInversion(InversionBase):
             result.iteration_models.append(final_velocity.copy())
             result.iteration_data_errors.append(final_residual.ravel().copy())
 
-        self.fop.createJacobian(pg.Vector(final_slowness))
+        if not jacobian_at_m:
+            # A run that stopped at the top of an iteration holds it already.
+            self.fop.createJacobian(pg.Vector(final_slowness))
         # Use the same coverage definition as PyGIMLi TravelTimeManager:
         # standardizedCoverage = sign(|C^T * C * rayCoverage|).
         if self.mgr is not None:

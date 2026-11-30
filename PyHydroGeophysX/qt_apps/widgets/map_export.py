@@ -132,7 +132,7 @@ class MapExportDialog(QDialog):
         super().__init__(parent)
         self.meta, self.arrays = meta, arrays
         self.setWindowTitle('Add result to Project Map')
-        self.resize(560, 380)
+        self.resize(560, 420)
         layout = QVBoxLayout(self)
         note = QLabel('Save a map snapshot in this project. Source results stay unchanged.\n'
                       'Profile elevation is not a map coordinate. Confirm the survey location below.')
@@ -148,12 +148,14 @@ class MapExportDialog(QDialog):
         self.mode.addItem('Straight line: start + bearing', 'straight')
         self.mode.addItem('CSV control points: distance,x,y', 'controls')
         self.mode.addItem('CSV positions: x,y (one row per sample)', 'rows')
+        self.mode.addItem('Google Earth KML/KMZ: line or points', 'kml')
         if meta['kind'] in ('grid', 'points', 'wells'):
             self.mode.removeItem(self.mode.findData('straight'))
             self.mode.removeItem(self.mode.findData('controls'))
         if meta['kind'] == 'wells':
             # Wells are placed where their own coordinates say, nowhere else.
             self.mode.removeItem(self.mode.findData('rows'))
+            self.mode.removeItem(self.mode.findData('kml'))
         form.addRow('Location', self.mode)
         self.crs = QComboBox()
         self.crs.setEditable(True)
@@ -177,16 +179,25 @@ class MapExportDialog(QDialog):
         form.addRow('Start Y', self.north)
         form.addRow('Bearing', self.bearing)
         self.csv = QLineEdit()
-        browse = QPushButton('Choose location CSV…')
+        browse = QPushButton('Choose location file…')
         browse.clicked.connect(self._browse)
         form.addRow(browse, self.csv)
-        sample_text = (f'{distance.size} wells, placed at their own easting and northing in the '
-                       'coordinate system above.' if meta['kind'] == 'wells' else
-                       f'{distance.size} horizontal model cells / stations. CSV rows follow stored result order.'
-                       if meta['kind'] in ('grid', 'points') else
-                       f'{distance.size} samples; distance {distance.min():g}–{distance.max():g} m. '
-                       'CSV rows must follow result order. Control points must span this distance range.')
-        self.sample_note = QLabel(sample_text)
+        self.notes = []     # how the placement was found, logged once it is saved
+        # What the result holds, then how the chosen location file must match it.
+        if meta['kind'] == 'wells':
+            self._sample_notes = (f'{distance.size} wells, placed at their own easting and '
+                                  'northing in the coordinate system above.', '', '')
+        elif meta['kind'] in ('grid', 'points'):
+            self._sample_notes = (f'{distance.size} horizontal model cells / stations.',
+                                  'CSV rows follow stored result order.',
+                                  'KML points are taken in file order.')
+        else:
+            self._sample_notes = (
+                f'{distance.size} samples; distance {distance.min():g}–{distance.max():g} m.',
+                'CSV rows must follow result order. Control points must span this distance range.',
+                'KML points with a distance field (x_m, distance, chainage) sit at it, else '
+                'distance 0 is the first point; the ends may run on past the file.')
+        self.sample_note = QLabel()
         self.sample_note.setWordWrap(True)
         form.addRow(self.sample_note)
         self.mode.currentIndexChanged.connect(self._sync)
@@ -201,24 +212,60 @@ class MapExportDialog(QDialog):
         mode = self.mode.currentData()
         for widget in (self.east, self.north, self.bearing):
             widget.setEnabled(mode == 'straight')
-        self.csv.setEnabled(mode in ('controls', 'rows'))
+        self.csv.setEnabled(mode in ('controls', 'rows', 'kml'))
+        # KML holds WGS84 longitude and latitude, whatever the survey used; the
+        # system chosen before comes back with the other modes.
+        if (mode == 'kml') == self.crs.isEnabled():
+            if mode == 'kml':
+                self._crs_before = self.crs.currentText()
+            self.crs.setCurrentText('EPSG:4326' if mode == 'kml' else self._crs_before)
+            self.crs.setEnabled(mode != 'kml')
+        held, csv_rule, kml_rule = self._sample_notes
+        self.sample_note.setText(f"{held} {kml_rule if mode == 'kml' else csv_rule}".strip())
 
     def _browse(self):
-        path, _ = QFileDialog.getOpenFileName(self, 'Survey location CSV', '', 'CSV (*.csv)')
+        if self.mode.currentData() == 'kml':
+            title, kinds = 'Survey location KML', 'Google Earth (*.kml *.kmz)'
+        else:
+            title, kinds = 'Survey location CSV', 'CSV (*.csv)'
+        path, _ = QFileDialog.getOpenFileName(self, title, '', kinds)
         if path:
             self.csv.setText(path)
 
     def placement(self):
         mode, crs = self.mode.currentData(), self.crs.currentText().strip()
+        self.notes = []
         if mode == 'embedded':
             return self.arrays['survey_xy'], crs
+        if mode == 'kml':
+            from PyHydroGeophysX.data_processing.kml import kml_positions, kml_profile
+
+            path = self.csv.text().strip()
+            if not path:
+                raise ValueError('Choose the KML or KMZ file of this survey.')
+            if self.meta['kind'] in ('grid', 'points'):
+                return kml_positions(path), 'EPSG:4326'
+            controls, how = kml_profile(path)
+            distance = np.asarray(self.arrays['distance'], dtype=float)
+            self.notes.append(f'Placed from {Path(path).name}: {how}.')
+            past = max(controls[0, 0] - distance.min(), distance.max() - controls[-1, 0])
+            if past > 0:
+                self.notes.append(
+                    f'The result spans {distance.min():g}–{distance.max():g} m and the KML '
+                    f'{controls[0, 0]:g}–{controls[-1, 0]:g} m: its ends continue straight '
+                    'along the first and last segments.')
+            return place_profile(distance, None, 0, controls, extend=True), 'EPSG:4326'
         if mode in ('controls', 'rows'):
-            data = np.genfromtxt(self.csv.text(), delimiter=',', names=True, encoding='utf8')
-            names = data.dtype.names or ()
+            import pandas as pd
+
+            from PyHydroGeophysX.data_processing.boreholes import _columns
+            from PyHydroGeophysX.data_processing.table_io import read_table
+
+            frame = read_table(self.csv.text())
             required = ('distance', 'x', 'y') if mode == 'controls' else ('x', 'y')
-            if not all(k in names for k in required):
-                raise ValueError('CSV must have columns: ' + ','.join(required))
-            table = np.column_stack([np.atleast_1d(data[k]) for k in required])
+            found = _columns(frame, required, (), 'survey location')
+            table = np.column_stack([pd.to_numeric(frame[found[k]], errors='coerce')
+                                     .to_numpy(dtype=float) for k in required])
             if mode == 'rows':
                 return table, crs
             return place_profile(self.arrays['distance'], None, 0, table), crs
@@ -269,6 +316,8 @@ def save_snapshot_to_map(page, meta, arrays):
                 QMessageBox.warning(page, 'Survey location', str(exc))
                 continue
             page.state.map_selected_id = entry['id']
+            for note in dialog.notes:
+                page.log(note)
             page.log(f"Saved '{entry['name']}' to Project Map.", 'success')
             page.navigateRequested.emit('project_map')
             break

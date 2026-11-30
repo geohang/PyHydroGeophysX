@@ -97,6 +97,26 @@ def _install_excepthook(show_dialog: bool) -> None:
     sys.excepthook = _hook
 
 
+def _skip_pyside_source_scan() -> None:
+    """Stop PySide6 reading the source of every module imported after it.
+
+    PySide6 lets a module choose snake_case names (``from __feature__ import
+    snake_case``), and to know which modules to switch for it reads the whole
+    source of each module imported once PySide6 is loaded, looking for the
+    word "PySide6". The studio imports over a thousand modules after it: each
+    costs a second file read - the compiled module would have been enough -
+    and its source text is then kept in memory, 25 MB of it with the 3-D
+    libraries loaded. No module of the studio or of the libraries it uses asks
+    for those names, so every module is given the default the scan would give a
+    PySide6 module, the ordinary names, without being read.
+
+    A PySide6 without this hook, or with it shaped differently, is left as it is.
+    """
+    feature = sys.modules.get("PySide6.support.feature")
+    if callable(getattr(feature, "_mod_uses_pyside", None)):
+        feature._mod_uses_pyside = lambda _module: True
+
+
 def _close_pyplot_figures() -> None:
     """Let the process end once the window has closed.
 
@@ -152,6 +172,7 @@ def main(argv: Optional[Sequence[str]] = None, *, assistant: Optional[str] = Non
     # Heavy GUI imports happen only here, inside the dedicated desktop process.
     from PySide6.QtWidgets import QApplication
 
+    _skip_pyside_source_scan()
     from PyHydroGeophysX.qt_apps import theme
     from PyHydroGeophysX.qt_apps.main_window import PyHydroGeophysXStudio
 

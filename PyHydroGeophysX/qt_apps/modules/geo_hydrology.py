@@ -63,6 +63,7 @@ from PyHydroGeophysX.qt_apps.qt_utils import (
     make_spinbox,
     merged_row,
     select_directory,
+    set_in_range,
     set_rows_visible,
 )
 from PyHydroGeophysX.qt_apps.widgets import colormaps as cmaps
@@ -875,8 +876,14 @@ class GeoHydrologyModule(BaseModule):
             return
         try:
             ctx = {"geo_data_dir": str(self._data_dir())}
-            params = {"model_data_dir": str(self._data_dir()),
-                      "output_dir": str(self.state.output_dir or "")}
+            # The sidecar is a working copy - the markers stay in memory and go
+            # with the run - so it belongs in the project's scratch folder,
+            # not at the project's root beside its runs.
+            try:
+                scratch = str(self.state.ensure_results_store().scratch_dir(self.module_key))
+            except Exception:  # noqa: BLE001 - no project store: the output folder
+                scratch = str(self.state.output_dir or "")
+            params = {"model_data_dir": str(self._data_dir()), "output_dir": scratch}
             info = geo_pipeline.derive_markers_from_interface(
                 ctx, params, interface, log=lambda m: self.log(m, "info"))
         except geo_pipeline.BackendUnavailable as exc:
@@ -1259,7 +1266,10 @@ class GeoHydrologyModule(BaseModule):
                 result.to_dict(),
                 recipe_path=self._workflow_recipe_path,
             )
-        self._on_run_ok(result.legacy_payload())
+        payload = result.legacy_payload()
+        # The workflow keeps its warnings beside the summary, not in it.
+        payload["warnings"] = list(result.warnings or payload.get("warnings") or [])
+        self._on_run_ok(payload)
 
     def _on_worker_log(self, message: str, level: str) -> None:
         self._run_status.setText(message)
@@ -1267,9 +1277,19 @@ class GeoHydrologyModule(BaseModule):
 
     def _on_run_ok(self, result: dict) -> None:
         self._progress.setRange(0, 1); self._progress.setValue(1)
+        # The Monte Carlo's warnings - most draws of a layer with no
+        # Waxman-Smits porosity, say - reached only the raw log as information.
+        warnings = [str(text) for text in result.get("warnings") or []]
+        for text in warnings:
+            self.log(text, "warn")
         self.log(f"Estimation complete: {result.get('products')}.", "success")
-        self._run_status.setText("Finished. The maps are on the Results tab.")
-        theme.set_tone(self._run_status, "ok")
+        if warnings:
+            self._run_status.setText(
+                f"Finished with {len(warnings)} warning{'s' if len(warnings) != 1 else ''}, "
+                "kept with the run. The maps are on the Results tab.")
+        else:
+            self._run_status.setText("Finished. The maps are on the Results tab.")
+        theme.set_tone(self._run_status, "warn" if warnings else "ok")
         self._last_result = result
         # Strip the in-process numpy payload before publishing to the bridge JSON.
         published = {k: v for k, v in result.items() if not k.startswith("_")}
@@ -1603,15 +1623,15 @@ class GeoHydrologyModule(BaseModule):
         if not isinstance(params, dict):
             return {"status": "failed", "error": "Provide 'params' as a JSON object."}
         handlers = {
-            "n_realizations": lambda v: self._n_real.setValue(int(v)),
-            "seed": lambda v: self._seed.setValue(int(v)),
-            "saturation": lambda v: self._saturation.setValue(float(v)),
+            "n_realizations": lambda v: set_in_range(self._n_real, v, int),
+            "seed": lambda v: set_in_range(self._seed, v, int),
+            "saturation": lambda v: set_in_range(self._saturation, v),
             # The cut lives on the Model view ("Hide below"), which the maps follow.
             "coverage_threshold": lambda v: self._model_view.set_hide_below(float(v)),
-            "preview_timestep": lambda v: self._survey.setValue(int(v)),
-            "tortuosity": lambda v: self._tortuosity.setValue(float(v)),
-            "wc_cmin": lambda v: self._wc_cmin.setValue(float(v)),
-            "wc_cmax": lambda v: self._wc_cmax.setValue(float(v)),
+            "preview_timestep": lambda v: set_in_range(self._survey, v, int),
+            "tortuosity": lambda v: set_in_range(self._tortuosity, v),
+            "wc_cmin": lambda v: set_in_range(self._wc_cmin, v),
+            "wc_cmax": lambda v: set_in_range(self._wc_cmax, v),
         }
         applied: Dict[str, Any] = {}
         ignored: Dict[str, str] = {}

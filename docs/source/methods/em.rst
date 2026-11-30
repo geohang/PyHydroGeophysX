@@ -55,6 +55,39 @@ A layered conductivity model per sounding, with the fit to the observed decay
 or the observed in-phase and quadrature response. Along a line, the laterally
 constrained result is a stitched conductivity section.
 
+.. _em-ground-conductivity:
+
+Ground conductivity meters (EM31)
+---------------------------------
+
+A ground conductivity meter such as the Geonics EM31-MK2 reads one apparent
+conductivity (mS/m) and one in-phase value (ppt) per station, at a fixed coil
+spacing and frequency. One reading per station does not resolve layers, so
+these surveys are mapped rather than inverted.
+
+``read_geonics_g31`` reads the ASCII ``.G31`` file that Geonics DAT31W writes
+from the logger's raw ``.R31`` file. Given an ``.R31``, it reads the
+``.G31`` beside it. Each reading keeps its dipole mode: ``V``, vertical dipole
+(about 6 m deep), or ``H``, horizontal dipole (about 3 m). Each reading is
+also placed at the GPS position interpolated in time between the fixes before
+and after it. A reading before the first fix, after the last one, or between
+fixes more than ``max_gps_gap`` seconds apart (default 5 s) gets no position.
+The positions are the GPS antenna's. With pyproj installed, the reader also
+gives UTM coordinates.
+
+.. code-block:: python
+
+   from PyHydroGeophysX.data_processing.emi import read_geonics_g31, write_emi_csv
+
+   survey = read_geonics_g31("03262021.G31")
+   print(survey["conductivity"][:5], survey["mode"][:5], survey["crs"])
+   write_emi_csv(survey, "03262021_em31.csv")   # one row per reading
+
+In Desktop Studio, **Project > Map > Import point product…** opens a ``.G31``
+(or ``.R31``) file. You then pick a component and a dipole mode, and the
+readings go on the map at their own GPS positions. The two modes see different
+depths, so they always go on separate layers.
+
 Choose a workflow
 -----------------
 

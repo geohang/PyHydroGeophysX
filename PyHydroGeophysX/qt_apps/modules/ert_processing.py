@@ -14,6 +14,7 @@ remains an internal fallback when a device parser raises.
 from __future__ import annotations
 
 import contextlib
+import html
 import json
 import os
 from pathlib import Path
@@ -61,6 +62,7 @@ from PyHydroGeophysX.qt_apps.qt_utils import (
     ReproduceBar,
     merged_row,
     select_directory,
+    set_in_range,
 )
 from PyHydroGeophysX.qt_apps.widgets import colormaps as cmaps
 from PyHydroGeophysX.qt_apps.widgets import length_units
@@ -76,6 +78,7 @@ from PyHydroGeophysX.qt_apps.workers import (
     ProcessProbeWorker,
     ProcessWorkflowWorker,
     TaskWorker,
+    warm_gpu_workflow_process,
 )
 from PyHydroGeophysX.data_processing.ert_io import save_edited_ert_container
 from PyHydroGeophysX.visualization.axis_units import length_factor, set_length_axis
@@ -190,6 +193,39 @@ _INSTRUMENTS: List[Tuple[str, Optional[str]]] = [
     ("Custom", "Custom"),
 ]
 
+#: Where the studio keeps the setup on which every ADTLERT check last passed,
+#: with the GPU it named.
+_ADTLERT_PASSED_KEY = "ert/adtlert/passed"
+
+
+def _passed_adtlert_device() -> Optional[str]:
+    """The GPU every ADTLERT check passed on, when they passed on this very setup
+    (``adtlert_probe.adtlert_setup_fingerprint``); None otherwise."""
+    from PySide6.QtCore import QSettings
+
+    from PyHydroGeophysX.qt_apps.adtlert_probe import adtlert_setup_fingerprint
+
+    try:
+        setup, device = json.loads(str(QSettings("PyHydroGeophysX", "Studio").value(
+            _ADTLERT_PASSED_KEY, "")))
+    except (TypeError, ValueError):
+        return None
+    return str(device) if setup == adtlert_setup_fingerprint() else None
+
+
+def _remember_adtlert_checks(device: Optional[str]) -> None:
+    """Keep that every ADTLERT check passed on this setup, on ``device``; or,
+    with None, forget it."""
+    from PySide6.QtCore import QSettings
+
+    from PyHydroGeophysX.qt_apps.adtlert_probe import adtlert_setup_fingerprint
+
+    saved = QSettings("PyHydroGeophysX", "Studio")
+    if device:
+        saved.setValue(_ADTLERT_PASSED_KEY, json.dumps([adtlert_setup_fingerprint(), device]))
+    else:
+        saved.remove(_ADTLERT_PASSED_KEY)
+
 
 class ERTProcessingModule(BaseModule):
     module_key = "ert_processing"
@@ -232,6 +268,7 @@ class ERTProcessingModule(BaseModule):
         self._adtlert_single_ready: Optional[bool] = None
         self._adtlert_timelapse_ready: Optional[bool] = None
         self._adtlert_checks: Dict[str, str] = {}
+        self._adtlert_device = ""        # the GPU the last runtime check named
         self._e4d_probe_worker: Optional[ProcessProbeWorker] = None
         self._e4d_probe_serial = 0
         self._e4d_found: Optional[Dict[str, Any]] = None   # the last E4D check
@@ -279,6 +316,7 @@ class ERTProcessingModule(BaseModule):
         self._tl_times: List[float] = []
         self._tl_timing: Optional[Any] = None   # acquisition times of the sequence
         self._tl_worker: Optional[Any] = None
+        self._tl_qc_worker: Optional[Any] = None   # the data QC that runs before the inversion
         self._tl_busy: Optional[BusyStateController] = None
         self._tl_recipe_path = ""
         self._tl_out: Optional[str] = None
@@ -883,7 +921,10 @@ class ERTProcessingModule(BaseModule):
             "and line search, so the fit assistance below drives it directly. The "
             "PyGIMLi manager runs its own loop and is available as a cross-check.\n\n"
             "ADTLERT uses a CUDA-accelerated cuDSS forward solve and GPU CGLS: 2.5D "
-            "on a profile, 3D on an imported tetrahedral mesh. A CUDA 12 GPU is "
+            "on a profile, 3D on a 3D survey's mesh (its prisms split into tetrahedra) "
+            "or an imported one. Over topography, data whose k column allows for it "
+            "run at full speed; for data with a flat-ground k the mesh's factors are "
+            "computed once per survey and kept. A CUDA 12 GPU is "
             "required; cuDSS and NVRTC come with ADTLERT. Windows is supported; Linux "
             "is recommended for the best performance. Pole arrays (remote electrodes) "
             "run too. The controls below remain available when this engine is "
@@ -1626,6 +1667,7 @@ class ERTProcessingModule(BaseModule):
         if self._engine.currentData() != "adtlert":
             self._adtlert_probe_serial += 1
             self._adtlert_status.setVisible(False)
+            warm_gpu_workflow_process(False)
             return
         self._adtlert_probe_serial += 1
         serial = self._adtlert_probe_serial
@@ -1633,9 +1675,23 @@ class ERTProcessingModule(BaseModule):
         self._adtlert_single_ready = None
         self._adtlert_timelapse_ready = None
         self._adtlert_checks = {}
+        self._adtlert_status.setVisible(True)
+        # A setup on which every check passed before (the same Python, packages
+        # and NVIDIA driver) skips them: 17 s a run would wait, or share the
+        # computer with. An ADTLERT run that fails forgets the pass, so the
+        # next selection checks again.
+        device = _passed_adtlert_device()
+        if device:
+            self._adtlert_runtime_ready = True
+            self._adtlert_single_ready = True
+            self._adtlert_timelapse_ready = True
+            self._adtlert_status.setText(
+                f"CUDA: ready ({device}) · GPU checks passed before on this setup")
+            theme.set_tone(self._adtlert_status, "ok")
+            warm_gpu_workflow_process(True)
+            return
         self._adtlert_status.setText("Checking CUDA, cuDSS, NVRTC and GPU CGLS…")
         theme.set_tone(self._adtlert_status, "hint")
-        self._adtlert_status.setVisible(True)
         worker = ProcessProbeWorker(
             "PyHydroGeophysX.inversion.adtlert_diagnostics",
             arguments=["--stage", "runtime"],
@@ -1658,7 +1714,8 @@ class ERTProcessingModule(BaseModule):
         if self._engine.currentData() != "adtlert":
             return
         self._adtlert_runtime_ready = True
-        self._adtlert_checks["runtime"] = f"CUDA: ready ({result['device']})"
+        self._adtlert_device = str(result.get("device") or "GPU")
+        self._adtlert_checks["runtime"] = f"CUDA: ready ({self._adtlert_device})"
         self._start_adtlert_numerical_check(serial, "single")
 
     def _start_adtlert_numerical_check(self, serial: int, stage: str) -> None:
@@ -1689,12 +1746,16 @@ class ERTProcessingModule(BaseModule):
             self._adtlert_status.setText(" · ".join(self._adtlert_checks.values()))
             healthy = self._adtlert_single_ready and self._adtlert_timelapse_ready
             theme.set_tone(self._adtlert_status, "ok" if healthy else "error")
+            _remember_adtlert_checks(self._adtlert_device if healthy else None)
+            if healthy:
+                warm_gpu_workflow_process(True)
 
     def _on_adtlert_probe_failed(self, serial: int, message: str) -> None:
         if serial != self._adtlert_probe_serial:
             return
         if self._engine.currentData() != "adtlert":
             return
+        _remember_adtlert_checks(None)
         self._adtlert_runtime_ready = False
         self._adtlert_single_ready = False
         self._adtlert_timelapse_ready = False
@@ -2248,8 +2309,17 @@ class ERTProcessingModule(BaseModule):
                         f"'{Path(path).name}' could not be read as {instrument}: {exc}"
                     ) from exc
                 warning = f"{instrument} loader failed ({exc}); fell back to pygimli's native reader."
-                elec, pseudo, nmeas, data, note, three_d = self._load_pygimli(
-                    path, elec_file, file_3d)
+                try:
+                    elec, pseudo, nmeas, data, note, three_d = self._load_pygimli(
+                        path, elec_file, file_3d)
+                except Exception as native:  # noqa: BLE001
+                    # PyGIMLi's own failure ("'NoneType' object has no attribute
+                    # 'importData'" for a file it does not know) says nothing a
+                    # user can act on; the chosen reader's reason does.
+                    raise ValueError(
+                        f"'{Path(path).name}' could not be read as {instrument}: {exc} "
+                        "PyGIMLi's own reader could not read it either. Check the "
+                        "instrument chosen for this file.") from native
                 reader, reason = "PyGIMLi", "ResIPy could not parse this file"
         return {"elec": elec, "pseudo": pseudo, "nmeas": nmeas, "data": data,
                 "warning": warning, "reader": reader, "reader_reason": reason,
@@ -2379,6 +2449,17 @@ class ERTProcessingModule(BaseModule):
         message = self._name_electrode_file(message)
         self.log(f"Could not load ERT data: {message}", "error")
         self._info.setText(f"Load failed: {message}")
+        kept = self._data_path if self._n_meas else None
+        if kept is not None:
+            # The survey loaded before stays, under the format it was read as:
+            # left on the one that failed, a run would invert it under that name.
+            loaded_format = getattr(self, "_loaded_format", None)
+            index = self._instrument.findData(loaded_format) if loaded_format else -1
+            if index >= 0 and index != self._instrument.currentIndex():
+                self._instrument.setCurrentIndex(index)
+            self._info.setText(f"Load failed: {html.escape(message)}<br>Still loaded: "
+                               f"<b>{html.escape(kept.name)}</b>, read as "
+                               f"{html.escape(self._instrument.currentText())}.")
         # Neither reader got there, so the line goes back to what is installed
         # rather than keeping the last file's answer.
         self._show_reader_status()
@@ -2520,6 +2601,9 @@ class ERTProcessingModule(BaseModule):
         format with no coordinates has to get them from somewhere.
         """
         meta = dict(getattr(std, "metadata", None) or {})
+        if meta.get("loader") == "pygimli_fallback":
+            # BERT files, and any format ResIPy could not parse (it warns so).
+            return "PyGIMLi", ""
         if meta.get("loader") != "local_parsers_resipy_fallback":
             return "ResIPy", ""
         reader = f"PyHydroGeophysX's {meta.get('parser_used') or meta.get('instrument')} reader"
@@ -2945,15 +3029,26 @@ class ERTProcessingModule(BaseModule):
 
             checks = []
             report.update(readings=total, pairing=reciprocal_pairing(scores), checks=checks)
-        keep = np.isfinite(rhoa) & (rhoa >= qc["min_rhoa"]) & (rhoa <= qc["max_rhoa"])
+        # A ρa of exactly 0 is no reading (an instrument writes it for a skipped
+        # or failed quadrupole), and the log-ρa inversion cannot take it: the
+        # default 0 floor let a field file's 349 of them through.
         reasons: List[str] = []
-        if int((~keep).sum()):
+        empty = rhoa == 0.0
+        if int(empty.sum()):
+            reasons.append(f"ρa = 0 (no reading) dropped {int(empty.sum())}")
+        if checks is not None:
+            checks.append({"name": "Apparent resistivity not 0 (no reading)", "threshold": "!= 0",
+                           "before": total, "after": total - int(empty.sum())})
+        in_range = np.isfinite(rhoa) & (rhoa >= qc["min_rhoa"]) & (rhoa <= qc["max_rhoa"])
+        keep = in_range & ~empty
+        outside = int((~in_range & ~empty).sum())
+        if outside:
             reasons.append(f"ρa outside {qc['min_rhoa']:g}–{qc['max_rhoa']:g} Ω·m dropped "
-                           f"{int((~keep).sum())}")
+                           f"{outside}")
         if checks is not None:
             checks.append({"name": "Apparent resistivity range",
                            "threshold": f"{qc['min_rhoa']:g} to {qc['max_rhoa']:g} ohm-m",
-                           "before": total, "after": int(keep.sum())})
+                           "before": total - int(empty.sum()), "after": int(keep.sum())})
         if qc["max_error"] > 0 and data.haveData("err"):
             before = int(keep.sum())
             keep &= np.asarray(data["err"], dtype=float) <= (qc["max_error"] / 100.0)
@@ -4850,12 +4945,26 @@ class ERTProcessingModule(BaseModule):
         self._set_rows_visible((self._reject_row, self._min_keep), on)
 
     def _on_inversion_failed(self, message: str) -> None:
+        if self._engine.currentData() == "adtlert":
+            _remember_adtlert_checks(None)      # the next selection checks again
         self._agent_run_state = "failed"
         self._agent_run_error = message
         self.fail_persisted_run(message, "ert.single_inversion")
         self.log(f"ERT inversion failed: {message}", "error")
 
+    def _mark_stopped(self, worker: Any) -> None:
+        """A run the user stopped: say so, not "completed" with the model of the run before."""
+        try:
+            cancelled = worker is not None and worker.is_cancelled()
+        except RuntimeError:  # Qt has already deleted it
+            cancelled = False
+        if cancelled:
+            self._agent_run_state = "stopped"
+            self._agent_run_error = ("Stopped by the user before it finished; any model shown "
+                                     "is from an earlier run.")
+
     def _reset_invert_button(self) -> None:
+        self._mark_stopped(self._inv_worker)
         if self._inv_busy is not None:
             self._inv_busy.finish()
             self._inv_busy = None
@@ -5480,9 +5589,8 @@ class ERTProcessingModule(BaseModule):
             self._on_tl_progress(done, total, f"Data QC {done}/{total}")
             # The status bar too: reading a long series takes minutes, and a bare
             # "Checking data quality" for that long reads as a hang.
-            worker = getattr(self, "_tl_qc_worker", None)
-            if worker is not None:
-                self._on_worker_progress(worker, done, total, "Checking data quality")
+            if self._tl_qc_worker is not None:
+                self._on_worker_progress(self._tl_qc_worker, done, total, "Checking data quality")
 
     @staticmethod
     def _describe_qc(qc: Dict[str, Any]) -> str:
@@ -6130,6 +6238,8 @@ class ERTProcessingModule(BaseModule):
         self._model_view.show_field(self._tl_mesh, values, kind=kind, coverage=cov, title=title)
 
     def _on_tl_failed(self, message: str, backend: bool) -> None:
+        if self._engine.currentData() == "adtlert":
+            _remember_adtlert_checks(None)      # the next selection checks again
         self._agent_run_state = "failed"
         self._agent_run_error = message
         self.fail_persisted_run(message, "ert.timelapse_inversion")
@@ -6140,6 +6250,8 @@ class ERTProcessingModule(BaseModule):
         self._tl_info.setText(text)
 
     def _reset_tl_button(self) -> None:
+        for worker in (self._tl_worker, self._tl_qc_worker):
+            self._mark_stopped(worker)
         if self._tl_busy is not None:
             self._tl_busy.finish()
             self._tl_busy = None
@@ -6627,9 +6739,16 @@ class ERTProcessingModule(BaseModule):
         rhoa_txt = ""
         if self._pseudo:
             vals = np.asarray([p[2] for p in self._pseudo], dtype=float)
+            # The range is of the positive readings; zeros and negatives are
+            # counted beside it, or 349 empty readings in 474 went unseen.
+            zero, negative = int(np.sum(vals == 0)), int(np.sum(vals < 0))
             vals = vals[np.isfinite(vals) & (vals > 0)]
             if vals.size:
                 rhoa_txt = f"<br>ρa: {vals.min():.0f}–{vals.max():.0f} Ω·m"
+            if zero or negative:
+                rhoa_txt += (f"<br><span style='color:{theme.color('red')}'>Not in that range: "
+                             f"{zero} readings at ρa = 0 (dropped as no reading), "
+                             f"{negative} below 0.</span>")
         # A file read under the wrong format still fills this panel with a
         # plausible electrode and measurement count, so the reason it cannot be
         # inverted belongs next to those numbers and not only in the log.
@@ -7203,7 +7322,8 @@ class ERTProcessingModule(BaseModule):
     def _agent_result_summary(self, last: Dict[str, Any]) -> Dict[str, Any]:
         """Expose the displayed model and its fit independently of Map exports."""
         running = False
-        for worker in (self._inv_worker, self._tl_worker):
+        # The time-lapse data QC runs first, on its own worker: the run is under way then too.
+        for worker in (self._inv_worker, self._tl_worker, self._tl_qc_worker):
             try:
                 running |= worker is not None and worker.isRunning()
             except RuntimeError:  # Qt may already have deleted the finished worker.
@@ -7243,7 +7363,7 @@ class ERTProcessingModule(BaseModule):
         state = self._agent_run_state
         if running:
             state = "running"
-        elif state != "failed" and (single or series or last):
+        elif state not in ("failed", "stopped") and (single or series or last):
             state = "completed"
         return {"inversion_status": state, "inversion_running": bool(running),
                 "has_model": bool(single or series), "result_summary": summary,
@@ -7273,12 +7393,24 @@ class ERTProcessingModule(BaseModule):
         # file list takes - and this waits for it with the window live, so the
         # studio does not freeze for the whole read. Starting it supersedes a
         # preview still in flight.
+        if p.is_dir():
+            return {"status": "failed", "error": f"{p.name} is a folder: give one data file in it."}
         outcome, value = self._load_and_wait(str(p))
         if outcome == "failed":
-            return {"status": "failed", "error": f"Could not load: {value}"}
+            kept = self._data_path if self._n_meas else None
+            return {"status": "failed", "error": f"Could not load: {value}",
+                    **({"still_loaded": kept.name, "read_as": self._instrument.currentText()}
+                       if kept is not None else {})}
         if outcome != "loaded":
             return {"status": "failed",
                     "error": f"A newer load replaced {p.name} before it finished."}
+        if not self._n_meas:
+            # A file read under the wrong instrument often yields its electrodes
+            # and no reading; "ok" with 0 measurements let a run go on with nothing.
+            return {"status": "failed", "electrodes": len(self._x), "measurements": 0,
+                    "error": (f"{p.name} read as {self._instrument.currentText()} gave no "
+                              "measurements: check the instrument, or the file. "
+                              + (self._data_note or "")).strip()}
         # Reflect the loaded file in the file list (it doubles as the loader).
         if str(p) not in self._tl_all:
             self._set_tl_files(self._tl_all + [str(p)])
@@ -7394,12 +7526,18 @@ class ERTProcessingModule(BaseModule):
         if self._ert_data_full is None:
             return {"status": "failed", "error": "Load ERT data first."}
         try:
+            low = float(args.get("min_rhoa", self._rmin.value()))
+            high = float(args.get("max_rhoa", self._rmax.value()))
+            if low >= high:
+                # Accepted before, it kept no reading, and later calls inherited it.
+                return {"status": "failed",
+                        "error": f"min_rhoa ({low:g}) must be below max_rhoa ({high:g})."}
             if "min_rhoa" in args:
-                self._rmin.setValue(float(args["min_rhoa"]))
+                set_in_range(self._rmin, args["min_rhoa"])
             if "max_rhoa" in args:
-                self._rmax.setValue(float(args["max_rhoa"]))
+                set_in_range(self._rmax, args["max_rhoa"])
             if "max_error" in args:
-                self._max_err.setValue(float(args["max_error"]))
+                set_in_range(self._max_err, args["max_error"])
             # The folded criteria are opt-in from the agent too: naming any one of
             # them unfolds the section, so the panel keeps matching what ran.
             if "average_reciprocal_pairs" in args:
@@ -7409,12 +7547,14 @@ class ERTProcessingModule(BaseModule):
                                      "so there are no reciprocal pairs to average."}
                 self._qc_average.setChecked(bool(args["average_reciprocal_pairs"]))
             extra = {"drop_nonpositive_rhoa": lambda v: self._qc_drop_neg.setChecked(bool(v)),
-                     "min_voltage": lambda v: self._qc_min_v.setValue(float(v)),
-                     "min_current": lambda v: self._qc_min_i.setValue(float(v)),
-                     "max_geometric_factor": lambda v: self._qc_max_k.setValue(float(v)),
-                     "max_contact_resistance": lambda v: self._qc_max_rc.setValue(float(v)),
-                     "max_stacking_spread": lambda v: self._qc_max_stack.setValue(float(v) * 100.0),
-                     "max_reciprocal_error": lambda v: self._qc_max_recip.setValue(float(v) * 100.0)}
+                     "min_voltage": lambda v: set_in_range(self._qc_min_v, v),
+                     "min_current": lambda v: set_in_range(self._qc_min_i, v),
+                     "max_geometric_factor": lambda v: set_in_range(self._qc_max_k, v),
+                     "max_contact_resistance": lambda v: set_in_range(self._qc_max_rc, v),
+                     "max_stacking_spread": lambda v: set_in_range(self._qc_max_stack,
+                                                                   float(v) * 100.0),
+                     "max_reciprocal_error": lambda v: set_in_range(self._qc_max_recip,
+                                                                    float(v) * 100.0)}
             used = [key for key in extra if key in args]
             for key in used:
                 extra[key](args[key])
@@ -7493,20 +7633,11 @@ class ERTProcessingModule(BaseModule):
             """The "Minimum" error, given as a fraction."""
             set_in_range(self._recip_floor, float(value) * 100.0)
 
-        def set_in_range(spin, value, cast=float):
-            """A value the box would clip is refused, so the reply says so
-            instead of reporting a setting that did not take."""
-            number = cast(value)
-            if not spin.minimum() <= number <= spin.maximum():
-                raise ValueError(f"must be between {spin.minimum():g} and "
-                                 f"{spin.maximum():g}")
-            spin.setValue(number)
-
         handlers = {
             # shared by single + time-lapse inversion
-            "lambda": lambda v: self._lam.setValue(float(v)),
-            "max_iterations": lambda v: self._iter.setValue(int(v)),
-            "relative_error": lambda v: self._relerr.setValue(float(v)),
+            "lambda": lambda v: set_in_range(self._lam, v),
+            "max_iterations": lambda v: set_in_range(self._iter, v, int),
+            "relative_error": lambda v: set_in_range(self._relerr, v),
             "mesh_quality": lambda v: set_in_range(self._quality, v),
             "para_depth": lambda v: set_in_range(self._para_depth, v),
             "para_max_cell_size": lambda v: set_in_range(self._para_max_cell, v),
@@ -7531,27 +7662,27 @@ class ERTProcessingModule(BaseModule):
             "error_model_fit": lambda v: set_error_fit(v),
             # Ticked by default; the list regroups as it changes.
             "pair_reciprocal_files": lambda v: self._tl_pair_box.setChecked(bool(v)),
-            "absolute_error": lambda v: self._abserr.setValue(float(v)),
-            "plateau_tolerance": lambda v: self._plateau.setValue(float(v) * 100.0),
-            "max_total_iterations": lambda v: self._iter_ceiling.setValue(int(v)),
+            "absolute_error": lambda v: set_in_range(self._abserr, v),
+            "plateau_tolerance": lambda v: set_in_range(self._plateau, v, scale=100.0),
+            "max_total_iterations": lambda v: set_in_range(self._iter_ceiling, v, int),
             "reject_outliers": lambda v: self._reject.setChecked(bool(v)),
-            "outlier_threshold": lambda v: self._reject_sigma.setValue(float(v)),
-            "outlier_passes": lambda v: self._reject_passes.setValue(int(v)),
-            "min_data_fraction": lambda v: self._min_keep.setValue(float(v) * 100.0),
+            "outlier_threshold": lambda v: set_in_range(self._reject_sigma, v),
+            "outlier_passes": lambda v: set_in_range(self._reject_passes, v, int),
+            "min_data_fraction": lambda v: set_in_range(self._min_keep, v, scale=100.0),
             "auto_lambda": lambda v: self._auto_lam.setChecked(bool(v)),
-            "target_chi2": lambda v: self._target_chi2.setValue(float(v)),
-            "chi2_tolerance": lambda v: self._chi2_tol.setValue(float(v)),
-            "max_lambda_trials": lambda v: self._lam_trials.setValue(int(v)),
+            "target_chi2": lambda v: set_in_range(self._target_chi2, v),
+            "chi2_tolerance": lambda v: set_in_range(self._chi2_tol, v),
+            "max_lambda_trials": lambda v: set_in_range(self._lam_trials, v, int),
             # time-lapse-only
-            "tl_alpha": lambda v: self._tl_alpha.setValue(float(v)),
+            "tl_alpha": lambda v: set_in_range(self._tl_alpha, v),
             "tl_norm": lambda v: set_combo(self._tl_type, v),
             "tl_windowed": lambda v: self._tl_windowed.setChecked(bool(v)),
-            "tl_window_size": lambda v: self._tl_window.setValue(int(v)),
+            "tl_window_size": lambda v: set_in_range(self._tl_window, v, int),
             "tl_low_memory": lambda v: self._tl_lowmem.setChecked(bool(v)),
             # aliases for the time-lapse names (these params are shared)
-            "tl_lambda": lambda v: self._lam.setValue(float(v)),
-            "tl_iterations": lambda v: self._iter.setValue(int(v)),
-            "tl_relative_error": lambda v: self._relerr.setValue(float(v)),
+            "tl_lambda": lambda v: set_in_range(self._lam, v),
+            "tl_iterations": lambda v: set_in_range(self._iter, v, int),
+            "tl_relative_error": lambda v: set_in_range(self._relerr, v),
             "tl_mesh_quality": lambda v: set_in_range(self._quality, v),
         }
         applied: Dict[str, Any] = {}
@@ -7704,11 +7835,13 @@ class ERTProcessingModule(BaseModule):
         if len(self._tl_files) < 2:
             return {"status": "failed", "error": "Add at least two ordered ERT files first.",
                     "files": len(self._tl_files)}
-        worker = getattr(self, "_tl_worker", None)
+        # A run starts with the data QC, on its own worker; the inversion's comes
+        # once that is done, so either one new means the run is under way.
+        workers = (self._tl_worker, self._tl_qc_worker)
         last = self._turn_log[-1] if self._turn_log else None
         self._run_timelapse()
-        if getattr(self, "_tl_worker", None) is worker:     # the page declined it
-            return {"status": "failed", "error": self._declined_since(last)}
+        if (self._tl_worker, self._tl_qc_worker) == workers:
+            return {"status": "failed", "error": self._declined_since(last)}   # declined
         return {"status": "started", "message": "Time-lapse inversion started. Ask for status shortly.",
                 "steps": len(self._tl_files)}
 

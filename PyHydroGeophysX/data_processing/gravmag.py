@@ -78,9 +78,36 @@ def spatially_balanced_indices(x: np.ndarray, y: np.ndarray, max_stations: int) 
     return selected
 
 
+def _station_line(x: np.ndarray, y: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """``(order, distance)`` when every station lies on one straight line, else ``None``.
+
+    ``order`` sorts the stations along the line and ``distance`` is each one's
+    position along it, from the first. A set of stations on one line cannot be
+    gridded into a map (the triangulation has no area), so the products of a
+    single line are its profile. All stations at one position are a line of
+    zero length.
+    """
+    x = np.asarray(x, dtype=float).ravel()
+    y = np.asarray(y, dtype=float).ravel()
+    centred = np.column_stack([x - x.mean(), y - y.mean()])
+    _, singular, axes = np.linalg.svd(centred, full_matrices=False)
+    if singular[0] > 0.0 and singular[1] > 1e-6 * singular[0]:
+        return None
+    along = centred @ axes[0]
+    order = np.argsort(along, kind="stable")
+    return order, along[order] - along[order[0]]
+
+
 def qc_products(x: np.ndarray, y: np.ndarray, value: np.ndarray, *, detrend: int = 1,
                 nx: int = 120, ny: int = 120) -> Dict[str, Any]:
-    """Calculate observed, regional and residual products for map/profile QC."""
+    """Calculate observed, regional and residual products for map/profile QC.
+
+    Stations on one straight line have no map: ``grids`` is then empty, ``line``
+    is true and ``profile`` carries the three fields along the line (``distance``,
+    ``x``, ``y`` and ``fields``, ordered along it), which is the QC such a survey
+    can have. A regional trend of degree ``d`` is then a polynomial of degree
+    ``d`` in the distance along the line.
+    """
     x = np.asarray(x, dtype=float).ravel()
     y = np.asarray(y, dtype=float).ravel()
     value = np.asarray(value, dtype=float).ravel()
@@ -96,7 +123,15 @@ def qc_products(x: np.ndarray, y: np.ndarray, value: np.ndarray, *, detrend: int
     else:
         regional, residual = regional_residual(x, y, value, degree=degree)
     fields = {"Observed": value, "Regional": regional, "Residual": residual}
-    grids = {name: grid_data(x, y, values, nx=nx, ny=ny) for name, values in fields.items()}
+    line = _station_line(x, y)
+    profile = None
+    if line is None:
+        grids = {name: grid_data(x, y, values, nx=nx, ny=ny) for name, values in fields.items()}
+    else:
+        order, distance = line
+        grids = {}
+        profile = {"distance": distance, "x": x[order], "y": y[order],
+                   "fields": {name: values[order] for name, values in fields.items()}}
     stats = {
         name: {"min": float(np.nanmin(values)), "max": float(np.nanmax(values)),
                "mean": float(np.nanmean(values)), "std": float(np.nanstd(values))}
@@ -105,28 +140,73 @@ def qc_products(x: np.ndarray, y: np.ndarray, value: np.ndarray, *, detrend: int
     # ``n_missing``: stations left out for a missing x, y or value, so a
     # caller can say how many the maps do not show.
     return {"x": x, "y": y, "fields": fields, "grids": grids, "stats": stats,
-            "detrend": degree, "n_missing": n_missing}
+            "detrend": degree, "n_missing": n_missing,
+            "line": line is not None, "profile": profile}
 
 
 def grid_data(x: np.ndarray, y: np.ndarray, value: np.ndarray,
               nx: int = 120, ny: int = 120, method: str = "linear") -> Dict[str, np.ndarray]:
-    """Grid scattered station values onto a regular map. Returns xx, yy, zz."""
-    from scipy.interpolate import griddata
+    """Grid scattered station values onto a regular map. Returns xx, yy, zz.
+
+    Raises
+    ------
+    ValueError
+        When the stations lie on one line, which has no area to grid.
+
+    The triangulation of the stations is kept for the next field on the same
+    stations and grid (``qc_products`` grids three), with griddata's numbers.
+    """
+    from PyHydroGeophysX.core.interpolation import _kept_griddata as griddata
     x = np.asarray(x, dtype=float); y = np.asarray(y, dtype=float)
     v = np.asarray(value, dtype=float)
+    if x.size and _station_line(x, y) is not None:
+        raise ValueError(
+            f"The {x.size} stations lie on one straight line, so there is no map to "
+            "grid. Use the profile along the line instead.")
     xi = np.linspace(float(x.min()), float(x.max()), int(nx))
     yi = np.linspace(float(y.min()), float(y.max()), int(ny))
     xx, yy = np.meshgrid(xi, yi)
-    zz = griddata((x, y), v, (xx, yy), method=method)
+    try:
+        zz = griddata((x, y), v, (xx.ravel(), yy.ravel()), method=method).reshape(xx.shape)
+    except Exception as exc:  # noqa: BLE001 - Qhull's own message names no cause
+        if type(exc).__name__ != "QhullError":
+            raise
+        raise ValueError(
+            f"The {x.size} stations cannot be triangulated into a map: they lie on, or "
+            "very nearly on, one line, or repeat a few positions.") from None
     if not np.all(np.isfinite(zz)):
-        zz_n = griddata((x, y), v, (xx, yy), method="nearest")
+        zz_n = griddata((x, y), v, (xx.ravel(), yy.ravel()), method="nearest").reshape(xx.shape)
         zz = np.where(np.isfinite(zz), zz, zz_n)
     return {"xx": xx, "yy": yy, "zz": zz}
 
 
+def qc_profile(qc: Dict[str, Any], field: str = "Residual",
+               p1: Optional[Sequence[float]] = None, p2: Optional[Sequence[float]] = None,
+               n: int = 200) -> Dict[str, np.ndarray]:
+    """``field`` of :func:`qc_products`' result along a profile, as
+    :func:`extract_profile` returns it: a single line of stations is its own
+    profile (``p1`` and ``p2`` are not needed), a map is sampled from ``p1`` to ``p2``."""
+    line = qc.get("profile")
+    if line is not None:
+        return {"distance": line["distance"], "x": line["x"], "y": line["y"],
+                "value": line["fields"][field]}
+    if p1 is None or p2 is None:
+        raise ValueError("A profile across the map needs its two ends, p1 and p2.")
+    return extract_profile(qc["grids"][field], p1, p2, n=n)
+
+
 def extract_profile(grid: Dict[str, np.ndarray], p1: Sequence[float], p2: Sequence[float],
                     n: int = 200) -> Dict[str, np.ndarray]:
-    """Sample a gridded field along the line p1 -> p2 (bilinear)."""
+    """Sample a gridded field along the line p1 -> p2 (bilinear).
+
+    The ends may run past the grid (those samples are NaN), but a line that
+    never touches the map has nothing to sample.
+
+    Raises
+    ------
+    ValueError
+        When no sample along the line falls on the grid.
+    """
     from scipy.interpolate import RegularGridInterpolator
     xx, yy, zz = grid["xx"], grid["yy"], grid["zz"]
     xi = xx[0, :]; yi = yy[:, 0]
@@ -135,6 +215,11 @@ def extract_profile(grid: Dict[str, np.ndarray], p1: Sequence[float], p2: Sequen
     px = p1[0] + t * (p2[0] - p1[0])
     py = p1[1] + t * (p2[1] - p1[1])
     vals = interp(np.column_stack([py, px]))
+    if not np.isfinite(vals).any():
+        raise ValueError(
+            f"The profile from ({p1[0]:g}, {p1[1]:g}) to ({p2[0]:g}, {p2[1]:g}) lies outside "
+            f"the map, which covers x {xi.min():g} to {xi.max():g} and y {yi.min():g} to "
+            f"{yi.max():g}.")
     dist = np.hypot(px - p1[0], py - p1[1])
     return {"distance": dist, "x": px, "y": py, "value": vals}
 
@@ -179,6 +264,7 @@ __all__ = [
     "qc_products",
     "grid_data",
     "extract_profile",
+    "qc_profile",
     "save_grid",
     "build_gravmag_config",
 ]

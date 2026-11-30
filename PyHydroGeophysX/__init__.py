@@ -17,6 +17,11 @@ __version__ = "0.5.0"
 # ``setdefault`` continues to respect an explicit user override.
 _os.environ.setdefault("QT_API", "pyside6")
 
+# Windows with ADTLERT and conda's MKL: MKL threads with TBB rather than its own
+# OpenMP runtime, which would abort a process that also holds Torch's (OMP Error
+# #15). MKL settles this when NumPy is imported, so it is set here, first.
+importlib.import_module("PyHydroGeophysX._internal.openmp").keep_mkl_off_openmp()
+
 # PYHYDROGEOPHYSX_MESHER=rustmesh: pyGIMLi's 2D meshing goes to rustmesh
 # instead of Triangle (core/rustmesh_backend.py). pyGIMLi is patched when it
 # loads, so the import stays light.

@@ -89,7 +89,8 @@ simulated example line. The run makes two steps before its report:
 - ``load_gpr_line`` reads the line and draws it as recorded under
   ``raw_data/``;
 - ``process_gpr_line`` runs the page's default recipe - dewow, time zero on
-  the first arrival, the mean trace removed, automatic gain over 25 ns - and
+  the first arrival, the mean trace removed, automatic gain over three antenna
+  periods (25 ns at least) - and
   writes ``gpr/<line>_processed.npz``, the radargram and
   ``gpr/<line>_processing.json``. ``gpr_params`` adds a band-pass
   (``bandpass``), migration (``migrate``) or another gain, or replaces the

@@ -2708,9 +2708,8 @@ def gpr_velocity(ctx: RunContext, profile: Any = None) -> Tuple[Optional[float],
     if eps is not None and eps >= 1.0:
         return (float(gpr.velocity_from_permittivity(eps)),
                 f"from the relative permittivity {eps:g} given for this run")
-    header = (getattr(profile, "metadata", None) or {}).get("permittivity")
-    if (getattr(profile, "instrument", "") == "GSSI DZT"
-            and isinstance(header, (int, float)) and header > 1.0):
+    header = gpr.header_permittivity(profile) if hasattr(profile, "metadata") else None
+    if getattr(profile, "instrument", "") == "GSSI DZT" and header is not None:
         return (float(gpr.velocity_from_permittivity(header)),
                 f"from the permittivity {float(header):g} in the file header, the value set on "
                 "the instrument when recording rather than a measurement of this ground")
@@ -2723,14 +2722,17 @@ def gpr_recipe(profile: Any, config: Mapping[str, Any],
 
     The GPR page's defaults: dewow over three antenna periods, time zero on
     the first arrival, the mean trace removed and automatic gain control over
-    25 ns. ``gpr_params`` adds a band-pass (``bandpass``: true for a quarter
-    to 2.5 times the antenna frequency, or ``[low, high]`` MHz), migration
+    three antenna periods, 25 ns at least. ``gpr_params`` adds a band-pass
+    (``bandpass``: true for a quarter to 2.5 times the antenna frequency, or
+    ``[low, high]`` MHz), migration
     (``migrate``, with the run's velocity), another gain (``gain``: ``agc``,
     ``tpow`` or ``none``), or replaces the lot (``steps``, as
     :func:`~PyHydroGeophysX.data_processing.gpr.process` takes them). Either
     way a migration uses the run's velocity (:func:`gpr_velocity`) and is
     left out without one.
     """
+    from PyHydroGeophysX.data_processing import gpr
+
     params = dict(config.get("gpr_params") or {})
     notes: List[str] = []
     unmigrated = ("Migration was asked for, but it needs a radar velocity and none was given, "
@@ -2765,8 +2767,11 @@ def gpr_recipe(profile: Any, config: Mapping[str, Any],
             notes.append(unmigrated)
     gain = str(params.get("gain") or "agc").lower()
     if gain == "agc":
+        # Three antenna periods, 25 ns at least, as on the studio's GPR page:
+        # 25 ns on a 50 MHz line follows the noise.
         steps.append({"name": "gain", "kind": "agc",
-                      "window_ns": _positive(params.get("agc_window_ns")) or 25.0})
+                      "window_ns": _positive(params.get("agc_window_ns"))
+                      or gpr.default_agc_window(profile)})
     elif gain in ("tpow", "power"):
         steps.append({"name": "gain", "kind": "tpow",
                       "power": _positive(params.get("gain_power")) or 1.5})

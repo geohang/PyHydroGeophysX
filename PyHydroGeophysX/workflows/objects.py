@@ -22,14 +22,18 @@ Nothing here imports PyGIMLi or pandas until a value needs them.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import importlib
 import json
 import pickle
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Tuple
 
 import numpy as np
+
+from PyHydroGeophysX._internal.utils import passes_windows_path_limit
 
 #: Manifest layout; a studio reading a newer one says so instead of guessing.
 OBJECTS_SCHEMA = 1
@@ -223,10 +227,26 @@ def is_plain_data(value: Any, depth: int = 0) -> bool:
     return False
 
 
+#: Room an object's file name takes inside the folder (``001_<40 characters>``
+#: and ``.bms.structure.json``).
+_NAME_ROOM = 64
+
+
 def objects_folder(result_file: str | Path) -> Path:
-    """Where the objects of the run whose result is ``result_file`` are written."""
-    result_file = Path(result_file)
-    return result_file.with_name(f"{result_file.stem}_objects")
+    """Where the objects of the run whose result is ``result_file`` are written.
+
+    Beside the result, unless the files in it would pass Windows' 260
+    characters, which Python and PyGIMLi cannot open there unless long paths
+    are enabled (a run deep in a OneDrive project): then a folder in the temp
+    directory named after the result, the same in the workflow process and in
+    the studio. Either way the studio removes it once the objects are read.
+    """
+    result_file = Path(result_file).resolve()
+    folder = result_file.with_name(f"{result_file.stem}_objects")
+    if passes_windows_path_limit(folder, _NAME_ROOM):
+        digest = hashlib.sha1(str(folder).lower().encode("utf-8")).hexdigest()[:16]
+        folder = Path(tempfile.gettempdir()) / "phgx_objects" / digest
+    return folder
 
 
 def save_objects(objects: Mapping[str, Any], folder: str | Path) -> Dict[str, Any]:

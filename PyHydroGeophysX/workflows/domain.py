@@ -650,6 +650,7 @@ def run_gravmag_process(spec: WorkflowSpec, context: RunContext) -> WorkflowRunR
         extract_profile,
         missing_station_message,
         qc_products,
+        qc_profile,
         save_grid,
     )
 
@@ -682,12 +683,10 @@ def run_gravmag_process(spec: WorkflowSpec, context: RunContext) -> WorkflowRunR
     profile = None
     if parameters.get("profile"):
         profile_config = parameters["profile"]
-        profile = extract_profile(
-            qc["grids"][str(profile_config.get("field", "Residual"))],
-            profile_config["p1"],
-            profile_config["p2"],
-            **_keywords_for(extract_profile, profile_config),
-        )
+        field = str(profile_config.get("field", "Residual"))
+        # A single line of stations is its own profile: it has no map to cut.
+        profile = qc_profile(qc, field, profile_config.get("p1"), profile_config.get("p2"),
+                             **_keywords_for(extract_profile, profile_config))
         profile_path = context.output_dir / "profile.csv"
         with profile_path.open("w", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)

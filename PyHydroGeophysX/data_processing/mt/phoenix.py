@@ -508,7 +508,8 @@ def read_phoenix(path: Any, *, sample_rate: Union[None, float, Sequence[float]] 
         layout_meta = recmeta.get("layout", {})
         found = assemble_runs(
             pieces, rate, make_channel,
-            station=str(layout_meta.get("Station_Name", recording.name)),
+            # The receiver's Station_Name is often left empty: the folder's name (serial and start) then.
+            station=str(layout_meta.get("Station_Name") or recording.name),
             latitude=float(timing.get("gps_lat", headers[next(iter(headers))]["latitude"])),
             longitude=float(timing.get("gps_lon", headers[next(iter(headers))]["longitude"])),
             elevation=float(timing.get("gps_alt", headers[next(iter(headers))]["elevation"])),

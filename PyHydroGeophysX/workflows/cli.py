@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -48,8 +49,8 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _quiet_pygimli_show() -> None:
-    """Silence the one warning every workflow that draws with pyGIMLi printed.
+def _quiet_harmless_warnings() -> None:
+    """Silence the warnings that read as failures in the studio's log.
 
     pyGIMLi's first figure calls ``plt.show()`` once, to register a viewer for
     the end of the script. A workflow draws on the non-interactive Agg backend,
@@ -57,10 +58,28 @@ def _quiet_pygimli_show() -> None:
     cannot be shown", and the warning machinery echoes the offending source
     line, ``plt.show()``, on a line of its own. In the studio's log the pair
     read as something having gone wrong, just as the inversion finished. Only
-    that message is filtered; every other warning still reaches the log.
+    these messages are filtered; every other warning still reaches the log.
     """
     warnings.filterwarnings(
         "ignore", message="FigureCanvasAgg is non-interactive", category=UserWarning)
+    # The same for ADTLERT's sparse cuDSS matrices: PyTorch notes once that it
+    # does not validate them, naming segfaults, on every GPU run that went fine.
+    warnings.filterwarnings(
+        "ignore", message="Sparse invariant checks are implicitly disabled",
+        category=UserWarning)
+
+
+def _quiet_pygimli_info() -> None:
+    """Keep pyGIMLi's own progress notes out of the run's output.
+
+    pyGIMLi logs at INFO what it does inside a forward run - "Found 2 regions.",
+    "Creating refined mesh (H2) to solve forward task.", a line for each result
+    it caches - stamped with a date and colour codes; one 3-D forward put 15 of
+    them in the studio's log. The run's own log says what it built. pyGIMLi's
+    warnings and errors still come through. A filter rather than a log level,
+    because pyGIMLi sets its level back to INFO itself (``setVerbose``).
+    """
+    logging.getLogger("pyGIMLi").addFilter(lambda record: record.levelno >= logging.WARNING)
 
 
 #: Set to 0 to let a run with ``--result-file`` outlive the program that started it.
@@ -145,7 +164,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(generate_python(spec, args.output))
         return 0
     recipe_dir = args.recipe.resolve().parent
-    _quiet_pygimli_show()
+    _quiet_harmless_warnings()
+    _quiet_pygimli_info()
     if args.result_file is not None:
         # Run for a program that waits for the result file - the studio, the
         # MCP server - so it is pointless, and costly, once that program is gone.

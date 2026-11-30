@@ -60,6 +60,7 @@ from PyHydroGeophysX.qt_apps.qt_utils import (
     make_spinbox,
     merged_row,
     select_directory,
+    set_in_range,
     set_rows_visible,
 )
 from PyHydroGeophysX.qt_apps.widgets import colormaps as cmaps
@@ -1060,7 +1061,10 @@ class Seismic3DModule(BaseModule):
             self._run_busy = None
         self._run_btn.setText("Build 3D model")
         self._progress.setVisible(False)
-        if self._worker is not None and self._worker.is_cancelled():
+        # The run is over: leave no worker behind, or whatever waits for
+        # "_worker is None" (the assistant waiting on a build) never stops.
+        worker, self._worker = self._worker, None
+        if worker is not None and worker.is_cancelled():
             self._run_problem = "Stopped by user"
             self._run_status.setText("Stopped before it finished. Press Build 3D model to "
                                      "start again.")
@@ -1226,20 +1230,20 @@ class Seismic3DModule(BaseModule):
             combo.setCurrentIndex(index)
 
         handlers = {
-            "velocity_threshold": lambda v: self._threshold.setValue(float(v)),
-            "horizontal_sampling": lambda v: self._interval.setValue(float(v)),
-            "grid_resolution": lambda v: self._grid_res.setValue(int(v)),
-            "depth": lambda v: self._depth.setValue(float(v)),
-            "vertical_layers": lambda v: self._n_layers.setValue(int(v)),
+            "velocity_threshold": lambda v: set_in_range(self._threshold, v),
+            "horizontal_sampling": lambda v: set_in_range(self._interval, v),
+            "grid_resolution": lambda v: set_in_range(self._grid_res, v, int),
+            "depth": lambda v: set_in_range(self._depth, v),
+            "vertical_layers": lambda v: set_in_range(self._n_layers, v, int),
             "interpolation": lambda v: set_combo(self._interp, v),
-            "z_scale": lambda v: self._z_scale.setValue(float(v)),
-            "max_points": lambda v: self._max_points.setValue(int(v)),
+            "z_scale": lambda v: set_in_range(self._z_scale, v),
+            "max_points": lambda v: set_in_range(self._max_points, v, int),
             "kriging_model": lambda v: set_combo(self._krig_model, v),
-            "range_x": lambda v: self._len_x.setValue(float(v)),
-            "range_y": lambda v: self._len_y.setValue(float(v)),
-            "range_z": lambda v: self._len_z.setValue(float(v)),
-            "variance": lambda v: self._krig_var.setValue(float(v)),
-            "nugget": lambda v: self._krig_nugget.setValue(float(v)),
+            "range_x": lambda v: set_in_range(self._len_x, v),
+            "range_y": lambda v: set_in_range(self._len_y, v),
+            "range_z": lambda v: set_in_range(self._len_z, v),
+            "variance": lambda v: set_in_range(self._krig_var, v),
+            "nugget": lambda v: set_in_range(self._krig_nugget, v),
         }
         applied: Dict[str, Any] = {}
         ignored: Dict[str, str] = {}

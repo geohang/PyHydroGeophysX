@@ -995,6 +995,15 @@ def run_timelapse_ert(
                 data.setSensorPosition(index, pygimli.Pos(*(float(v) for v in position)))
         for name, data in zip(basenames, containers):
             data.save(os.path.join(clean_dir, name))
+    # ADTLERT over topography forms apparent resistivity with factors of its
+    # own: each survey's k is checked against the mesh's, and the clean files of
+    # those rebuilt are written again for the engine to read.
+    from .ert_inversion import ensure_series_geometric_factors
+
+    geometry_info = ensure_series_geometric_factors(containers, mesh, engine=engine, log=log)
+    if geometry_info.get("rebuilt"):
+        for name, data in zip(basenames, containers):
+            data.save(os.path.join(clean_dir, name))
     # The smoothness stops at the zone outlines for every engine: the in-house
     # one and PyGIMLi read the marked edges, ADTLERT turns them into units.
     decoupled_edges = 0
@@ -1376,6 +1385,8 @@ def run_timelapse_ert(
         "save_memory": bool(save_memory),
         # The data errors the engine was handed, and what it did with them.
         "data_error": data_error,
+        # Whether each survey's geometric factors were checked, and how many rebuilt.
+        "geometric_factors": geometry_info,
         "chi2": final_chi2,
         "chi2_history": chi2_history,
         "auto_lambda": lambda_report,

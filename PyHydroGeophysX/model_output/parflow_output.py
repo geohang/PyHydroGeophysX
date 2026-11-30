@@ -93,6 +93,26 @@ def read_pfb_standalone(filename: str) -> np.ndarray:
         return data
 
 
+def read_pfb_header(filename: str) -> Dict[str, float]:
+    """The grid a PFB file is on: its origin, cell counts and cell sizes.
+
+    ParFlow's arrays are ``(nz, ny, nx)`` with ``k = 0`` the bottom layer and
+    ``j = 0`` the southern row, ``x0, y0, z0`` the lower south-west corner.
+    ``dz`` is the base layer thickness; a run with variable dz multiplies it
+    by the values in its ``dz_mult`` output.
+
+    Args:
+        filename: Path to the .pfb file
+
+    Returns:
+        dict: ``x0, y0, z0`` (float), ``nx, ny, nz`` (int), ``dx, dy, dz`` (float).
+    """
+    with open(filename, 'rb') as f:
+        x0, y0, z0, nx, ny, nz, dx, dy, dz = struct.unpack('>3d3i3d', f.read(60))
+    return {"x0": x0, "y0": y0, "z0": z0, "nx": nx, "ny": ny, "nz": nz,
+            "dx": dx, "dy": dy, "dz": dz}
+
+
 # ---------------------------------------------------------------------------
 # read pfb
 # ---------------------------------------------------------------------------

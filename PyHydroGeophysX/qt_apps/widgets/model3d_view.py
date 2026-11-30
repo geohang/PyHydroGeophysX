@@ -296,9 +296,13 @@ class VTKVolumeView(QWidget):
             self._default_cmap = str(cmap)
             self._choose_field_colormap()
             self._opacity = float(opacity)
+            # A model's values sit on its cells: their count is the model's size,
+            # where the corner points (742 for 3240 cells) told nothing.
+            size = (f"{getattr(self._mesh, 'n_cells', 0)} cells"
+                    if self._scalar and self._scalar in self._mesh.cell_data else
+                    f"{getattr(self._mesh, 'n_points', 0)} points")
             self._info.setText(
-                f"<b>{vtk_path.name}</b>  ·  "
-                f"{getattr(self._mesh, 'n_points', 0)} points"
+                f"<b>{vtk_path.name}</b>  ·  {size}"
                 + (f"  ·  scalar: {self._scalar}" if self._scalar else "")
                 + "  ·  drag to rotate, wheel to zoom"
             )

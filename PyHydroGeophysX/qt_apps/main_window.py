@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, QSettings, QTimer, Qt
+from PySide6.QtCore import QEvent, QSettings, QSize, QTimer, Qt
 from PySide6.QtGui import QAction, QActionGroup
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QDockWidget,
     QFileDialog,
@@ -36,7 +37,7 @@ from PyHydroGeophysX.qt_apps.agent.chat_panel import AssistantChatPanel
 from PyHydroGeophysX.qt_apps.agent.controller import StudioController
 from PyHydroGeophysX.qt_apps import stall_watch
 from PyHydroGeophysX.qt_apps.layout_fit import relax_minimum_width
-from PyHydroGeophysX.qt_apps.modules import build_module
+from PyHydroGeophysX.qt_apps.modules import MODULE_SPECS, build_module
 from PyHydroGeophysX.qt_apps.modules.base import GENERIC_ACTIVITY, BaseModule
 from PyHydroGeophysX.qt_apps.results_store import run_title
 from PyHydroGeophysX.qt_apps.state import StudioState
@@ -78,6 +79,33 @@ def _elapsed_since(page, now: float) -> str:
     return f"{seconds // 3600} h {seconds % 3600 // 60:02d} min"
 
 
+class _PageStack(QStackedWidget):
+    """The stack of module pages, sized without asking every page its height.
+
+    A stack whose current page has word-wrapped text or wrapping rows takes a
+    height that depends on its width, and Qt's stacked layout answers that for
+    the whole stack by asking every page in it, the hidden ones included. The
+    window asks whenever its layout is settled again, which every page switch
+    causes, so with all the pages built each switch to such a page spent 60 ms
+    measuring pages that were not on screen. The window does not need the
+    answer: the stack takes the space the docks leave, and a page lays its
+    own content out for the rectangle it is given. The stack's minimum size,
+    the largest of its pages' minimums, is unchanged.
+    """
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802 - Qt's name
+        return False
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802 - Qt's name
+        return -1
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt's name
+        return self.layout().sizeHint()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt's name
+        return self.layout().minimumSize()
+
+
 def _stop_page_workers(pages) -> None:
     """Cancel and join every page's workers; stopping is best effort."""
     for page in list(pages):
@@ -103,7 +131,7 @@ class PyHydroGeophysXStudio(QMainWindow):
         self._log_dock = self._make_dock("Log", self._log_panel, Qt.BottomDockWidgetArea)
 
         # Home owns its welcome area; other pages use the full central space.
-        self._stack = QStackedWidget()
+        self._stack = _PageStack()
         container = QWidget()
         outer = QVBoxLayout(container)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -523,7 +551,7 @@ class PyHydroGeophysXStudio(QMainWindow):
     def show_module(self, key: str) -> None:
         key = key or "home"
         if key not in self._pages:
-            page = build_module(key, self.state, self.log)
+            page = self._build_page(key)
             # A page's own content width becomes a hard floor on the window, which
             # on a 1920 px screen the OS cannot satisfy. Relax it once, at build.
             relax_minimum_width(page)
@@ -554,6 +582,29 @@ class PyHydroGeophysXStudio(QMainWindow):
             self._pick_action.setChecked(False)
         self._refresh_properties()
         self._refresh_status()
+
+    def _build_page(self, key: str) -> BaseModule:
+        """Build the page for ``key``, saying so while it takes.
+
+        A page is built the first time it is opened, and its libraries are
+        loaded then: a second or more for the 3-D pages, longer from a cold
+        disk. The window cannot paint meanwhile, so the status bar names the
+        page first and the pointer shows the wait; without them a slow first
+        opening looks like a click that did nothing.
+        """
+        label = getattr(self, "_status_label", None)
+        shown = self.isVisible() and label is not None
+        if shown:
+            title = MODULE_SPECS.get(key, ("", "", "Home"))[2]
+            label.setText(f"Opening {title}…")
+            theme.set_tone(label, "busy")
+            label.repaint()
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            return build_module(key, self.state, self.log)
+        finally:
+            if shown:
+                QApplication.restoreOverrideCursor()
 
     # -- status bar ----------------------------------------------------------
     def _refresh_status(self, *_changed) -> None:

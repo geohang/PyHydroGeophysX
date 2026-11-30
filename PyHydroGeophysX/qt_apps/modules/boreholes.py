@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QSpinBox,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -35,7 +36,7 @@ from PySide6.QtWidgets import (
 from PyHydroGeophysX.data_processing import boreholes as bh
 from PyHydroGeophysX.qt_apps import theme
 from PyHydroGeophysX.qt_apps.modules.base import BaseModule, LogFn
-from PyHydroGeophysX.qt_apps.qt_utils import ContentWidthScrollArea
+from PyHydroGeophysX.qt_apps.qt_utils import ContentWidthScrollArea, Debouncer
 from PyHydroGeophysX.qt_apps.widgets import borehole_panel, length_units
 from PyHydroGeophysX.qt_apps.widgets.readout import toolbar_row
 
@@ -104,6 +105,10 @@ class BoreholesModule(BaseModule):
         self._tabs.currentChanged.connect(lambda *_: self._redraw())
         root.addWidget(self._tabs, stretch=1)
         self._map.canvas.mpl_connect("button_press_event", self._on_map_click)
+        # The logs' titles and legend are laid out for the canvas's width, so they
+        # are laid out again once a resize has settled.
+        self._relayout = Debouncer(self._relayout_logs, 200, self)
+        self._logs.canvas.mpl_connect("resize_event", self._relayout.trigger)
 
         column = QWidget()
         column_layout = QVBoxLayout(column)
@@ -157,6 +162,17 @@ class BoreholesModule(BaseModule):
         self._date.setEnabled(False)
         self._date.dateChanged.connect(lambda *_: self._redraw())
         form.addRow("Date", self._date)
+        # A reading from another season is not the water level of this date.
+        self._tolerance = QSpinBox()
+        self._tolerance.setRange(1, 3650)
+        self._tolerance.setValue(30)
+        self._tolerance.setSuffix(" days")
+        self._tolerance.setKeyboardTracking(False)   # one redraw per typed value, not per digit
+        self._tolerance.setEnabled(False)
+        self._tolerance.setToolTip("A reading counts for the date only when it was made this "
+                                   "close to it; a well with none says so.")
+        self._tolerance.valueChanged.connect(lambda *_: self._redraw())
+        form.addRow("Reading within", self._tolerance)
         layout.addLayout(form)
         return box
 
@@ -181,8 +197,13 @@ class BoreholesModule(BaseModule):
 
         return wells_snapshot(self._store.data)
 
+    def _relayout_logs(self) -> None:
+        if self._tabs.tabText(self._tabs.currentIndex()) == LOGS:
+            self._redraw()
+
     def _on_water_mode(self, *_args: Any) -> None:
-        self._date.setEnabled(self._water_mode.currentData() == "date")
+        for widget in (self._date, self._tolerance):
+            widget.setEnabled(self._water_mode.currentData() == "date")
         self._redraw()
 
     def _when(self):
@@ -303,9 +324,10 @@ class BoreholesModule(BaseModule):
             if not wells:
                 pane.empty()
                 return
-            bh.draw_well_logs(pane.figure, data, wells, when=self._when(), length_unit=unit,
+            # The drawing sets its own margins, for its titles and its legend.
+            bh.draw_well_logs(pane.figure, data, wells, when=self._when(),
+                              tolerance_days=self._tolerance.value(), length_unit=unit,
                               water_color=theme.DATA_COLOR, edge_color=ink)
-            pane.figure.subplots_adjust(left=0.08, right=0.98, top=0.9, bottom=0.12)
             pane.drawn()
         else:
             pane = self._water
@@ -391,7 +413,11 @@ class BoreholesModule(BaseModule):
             n = panel.load_file(kind, str(path))
         except Exception as exc:  # noqa: BLE001 - a bad table is reported, not raised
             return {"status": "failed", "error": str(exc)}
-        return {"status": "ok", "read": n, **self._agent_status()}
+        # Warnings travel with the answer: "ok" for a file whose coordinates were
+        # half unreadable would otherwise read as a clean load.
+        warnings = list(panel.last_warnings)
+        return {"status": "ok", "read": n, **({"warnings": warnings} if warnings else {}),
+                **self._agent_status()}
 
     def _agent_status(self) -> Dict[str, Any]:
         data = self._store.data

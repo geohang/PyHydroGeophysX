@@ -38,11 +38,12 @@ A Python package for integrating hydrological model outputs (MODFLOW, ParFlow) w
 
 ### Recommended — conda
 
-conda handles PyGIMLi's binary dependencies:
+conda provides Python, and pip installs the rest with PyGIMLi's compiled core ([details, and older Macs](https://geohang.github.io/PyHydroGeophysX/installation.html#conda-environment)):
 
 ```bash
 conda env create -f environment.yml
 conda activate pyhydrogeophysx
+pip install -e ".[geophysics]"
 ```
 
 ### From PyPI
@@ -53,7 +54,7 @@ pip install "pyhydrogeophysx[geophysics]"    # + ERT, SRT, EM, MT and gravity/ma
 pip install "pyhydrogeophysx[all]"           # every extra except adtlert, ert and mcp
 ```
 
-If `pip` fails on PyGIMLi, install it first with `conda install -c gimli pygimli`, then add the extras.
+If pip finds no PyGIMLi build for your system (older and Intel Macs), install it from the gimli conda channel first ([how](https://geohang.github.io/PyHydroGeophysX/installation.html#conda-environment)), then add the extras.
 
 ### From source
 
@@ -218,7 +219,7 @@ result = run_ert_manager_inversion("e4d.ohm", "out_gpu", max_iterations=4, engin
 print(result["engine_requested"], "->", result["engine"])   # adtlert -> adtlert
 ```
 
-`adtlert -> pyhydro` means it fell back, normally because Torch is a CPU-only wheel or cuDSS or NVRTC is missing. `line2.dat` works for this check too: its remote (pole) electrodes run on ADTLERT. A 3D survey runs on ADTLERT's 3D forward when given a tetrahedral mesh (`mesh_file=`).
+`adtlert -> pyhydro` means it fell back, normally because Torch is a CPU-only wheel or cuDSS or NVRTC is missing. `line2.dat` works for this check too: its remote (pole) electrodes run on ADTLERT. A 3D survey runs on ADTLERT's 3D forward, on its generated mesh or an imported tetrahedral one (`mesh_file=`).
 
 ---
 

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import datetime as _dt
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import numpy as np
 from PySide6.QtCore import QObject, Qt, Signal
@@ -150,6 +150,8 @@ class BoreholeDataPanel(QWidget):
         super().__init__(parent)
         self._store = store
         self._log = log or (lambda message, level="info": None)
+        #: What the last file read warned about, for a caller that has no log to read.
+        self.last_warnings: List[str] = []
         self._syncing = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -362,24 +364,66 @@ class BoreholeDataPanel(QWidget):
     def load_file(self, kind: str, path: str) -> int:
         """Read ``path`` as ``kind`` ('wells', 'lithology', 'water', 'logs'); returns rows read."""
         data = self._store.data
+        problems: List[str] = []
+        self.last_warnings = []
         if kind == "wells":
-            rows = bh.read_wells(path)
+            rows = bh.read_wells(path, problems=problems)
+            self._require_rows(kind, rows, path, problems)
+            ids = [w.well_id for w in rows]
+            twice = sorted({i for i in ids if ids.count(i) > 1})
+            if twice:
+                # One id per well: the later row replaced the earlier without a word.
+                self._warn(f"{Path(path).name} names {', '.join(twice)} more than once; each "
+                           "keeps its last row. Give every well its own id.")
+            no_xy = sorted(w.well_id for w in rows
+                           if not (np.isfinite(w.easting) and np.isfinite(w.northing)))
+            if no_xy:
+                # Which cell, and what it held, when the reader could tell.
+                detail = ("; ".join(problems[:4]) + ("; …" if len(problems) > 4 else "")
+                          if problems else "check the coordinates' columns, decimal points "
+                                           "and delimiter")
+                self._warn(f"{len(no_xy)} wells have no readable position ({', '.join(no_xy[:5])}"
+                           f"{'…' if len(no_xy) > 5 else ''}): {detail}.")
             data.wells.update({w.well_id: w for w in rows})
         elif kind == "lithology":
-            rows = bh.read_lithology(path)
+            rows = bh.read_lithology(path, problems=problems)
+            self._require_rows(kind, rows, path, problems)
+            if problems:
+                self._warn(f"{Path(path).name}: " + "; ".join(problems[:4])
+                           + ("; …" if len(problems) > 4 else "") + ".")
             ids = {r.well_id for r in rows}
             data.lithology = [i for i in data.lithology if i.well_id not in ids] + rows
         elif kind == "logs":
             rows = bh.read_geophysical_logs(path)
+            self._require_rows(kind, rows, path)
             keys = {(g.well_id, g.name) for g in rows}
             data.logs = [g for g in data.logs if (g.well_id, g.name) not in keys] + rows
         else:
             rows = bh.read_water_levels(path)
-            data.water_levels = data.water_levels + rows
+            self._require_rows(kind, rows, path)
+            # A reading already held (the same file loaded again) is replaced, not
+            # added a second time: the series doubled, 1026 readings to 2052.
+            keys = {(w.well_id, w.time) for w in rows}
+            data.water_levels = [w for w in data.water_levels
+                                 if (w.well_id, w.time) not in keys] + rows
         data.complete_legend()
         self._store.sources[kind] = Path(path).name
         self._store.notify()
         return len(rows)
+
+    def _warn(self, message: str) -> None:
+        self.last_warnings.append(message)
+        self._log(message, "warn")
+
+    @staticmethod
+    def _require_rows(kind: str, rows: list, path: str, problems: Sequence[str] = ()) -> None:
+        """Say so when a file held nothing of this kind, instead of loading 0 rows as ok."""
+        if rows:
+            return
+        what = {"wells": "wells", "lithology": "lithology intervals", "water": "water levels",
+                "logs": "geophysical logs"}[kind]
+        raise ValueError(f"No {what} were found in {Path(path).name}: it has a header row but "
+                         "no usable data rows." + (f" For example, {problems[0]}." if problems else ""))
 
     def _load(self, kind: str) -> None:
         names = {"wells": "wells", "lithology": "lithology logs", "water": "water levels",

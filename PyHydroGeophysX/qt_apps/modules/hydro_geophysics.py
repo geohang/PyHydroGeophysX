@@ -16,14 +16,16 @@ here, and the forward runs go to a worker process.
 
 from __future__ import annotations
 
+import re
+from concurrent.futures import CancelledError
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.transforms import offset_copy
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QEventLoop, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -49,6 +51,7 @@ from PySide6.QtWidgets import (
 from PyHydroGeophysX.core.hydro_profile import inactive_cells, zone_boundaries
 from PyHydroGeophysX.data_processing import run_inputs
 from PyHydroGeophysX.Hydro_modular import hydro_to_geophysics as hydro_pipeline
+from PyHydroGeophysX.model_output import hydro_bundle
 from PyHydroGeophysX.qt_apps import io_utils, theme
 from PyHydroGeophysX.qt_apps.modules.base import BaseModule, LogFn
 from PyHydroGeophysX.qt_apps.qt_utils import (
@@ -59,6 +62,7 @@ from PyHydroGeophysX.qt_apps.qt_utils import (
     make_spinbox,
     merged_row,
     select_directory,
+    set_in_range,
     set_rows_visible,
 )
 from PyHydroGeophysX.qt_apps.widgets import colormaps as cmaps
@@ -74,7 +78,7 @@ from PyHydroGeophysX.qt_apps.widgets.guided import (
 )
 from PyHydroGeophysX.qt_apps.widgets.image_view import ZoomableImageView
 from PyHydroGeophysX.qt_apps.widgets.readout import toolbar_row
-from PyHydroGeophysX.qt_apps.widgets.run_controls import progress_with_stop
+from PyHydroGeophysX.qt_apps.widgets.run_controls import StopButton, progress_with_stop
 from PyHydroGeophysX.qt_apps.workers import ProcessWorkflowWorker, TaskWorker
 from PyHydroGeophysX.visualization.axis_units import set_section_axes
 from PyHydroGeophysX.workflows import (
@@ -140,13 +144,37 @@ _EXAMPLE_SNAPSHOT = 5
 
 _INPUT_FORMAT_FALLBACK = (
     "# Hydro input data format\n\n"
-    "Place these four files in one folder:\n\n"
+    "Open a ParFlow run folder (`<run>.out.satur.*.pfb` and "
+    "`<run>.out.porosity.pfb`), or place these four files in one folder:\n\n"
     "- `Watercontent.npy` - (n_time, n_layers, ny, nx) or (n_layers, ny, nx)\n"
     "- `Porosity.npy` - (n_layers, ny, nx)\n"
     "- `top.npy` - surface grid (ny, nx), NumPy\n"
     "- `bot.npy` - layer bottoms (n_layers, ny, nx)\n\n"
     "See hydro_input_format.md for details."
 )
+
+
+def _parflow_arrays(folder: Path, cache_root: Path, log: Callable[[str], None],
+                    cancelled: Callable[[], bool]) -> Optional[Path]:
+    """``folder``'s ParFlow run converted to arrays under ``cache_root``; None when it holds none.
+
+    For a TaskWorker thread. ``log`` is told ``"<done>/<total>"`` time steps as
+    the conversion goes, once per per cent, and the conversion stops at the next
+    time step once ``cancelled()``.
+    """
+    if hydro_bundle.parflow_run_name(folder) is None:
+        return None
+    shown = [-1]
+
+    def progress(done: int, total: int) -> None:
+        if cancelled():
+            raise CancelledError()
+        percent = 100 * done // max(total, 1)
+        if percent != shown[0]:
+            shown[0] = percent
+            log(f"{done}/{total}")
+
+    return hydro_bundle.parflow_bundle(folder, cache_root, progress=progress)
 
 
 class HydroGeophysicsModule(BaseModule):
@@ -156,6 +184,21 @@ class HydroGeophysicsModule(BaseModule):
     def __init__(self, state: Any, log: LogFn, parent=None) -> None:
         super().__init__(state, log, parent)
         self._manual_dir: Optional[Path] = None
+        #: Where the arrays of a ParFlow run folder were converted to (see
+        #: _arrays_dir); None for a folder that holds the arrays itself.
+        self._bundle_dir: Optional[Path] = None
+        #: A map cell's width along a row and along a column, in metres.
+        self._cell_size: Tuple[float, float] = (1.0, 1.0)
+        #: Why the opened folder gave no model, beyond missing files.
+        self._load_problem = ""
+        #: The worker converting the opened ParFlow run (_convert_parflow), and
+        #: whether _reload was asked again while it ran.
+        self._convert_worker: Optional[TaskWorker] = None
+        self._reload_pending = False
+        #: What to do once the model being loaded is on the page (_reload), and
+        #: the event loops of the assistant's actions waiting for it.
+        self._after_load: Optional[Callable[[], None]] = None
+        self._load_waiters: List[QEventLoop] = []
         self._wc = self._por = self._top = self._bot = None
         #: Map cells outside the model domain, hidden on the Ground surface and
         #: Porosity maps.
@@ -172,6 +215,11 @@ class HydroGeophysicsModule(BaseModule):
         #: stopped - for the assistant, whose status would otherwise still show
         #: the result before it; "" while a run is under way or succeeded.
         self._run_problem = ""
+        #: Every run finished on this page, oldest first: its time step, methods,
+        #: line, output folder and data files - for the assistant, which has no
+        #: other way to find an earlier run's files (to compare two time steps,
+        #: say) once a later run has replaced the page's result.
+        self._finished_runs: List[Dict[str, Any]] = []
         self._preview_worker: Optional[TaskWorker] = None
         self._preview_debounced = Debouncer(self._update_preview, 120)
         self._section_debounced = Debouncer(self._draw_section, 80)
@@ -431,13 +479,13 @@ class HydroGeophysicsModule(BaseModule):
         open_btn = QPushButton("Open folder…")
         open_btn.setProperty("primary", True)
         open_btn.setIcon(theme.icon("fa5s.folder-open", color="#ffffff"))
-        open_btn.setToolTip("Open a folder with Watercontent.npy, Porosity.npy, top.npy "
-                            "and bot.npy.")
+        open_btn.setToolTip("Open a ParFlow run folder, or a folder with Watercontent.npy, "
+                            "Porosity.npy, top.npy and bot.npy.")
         open_btn.clicked.connect(self._select_folder)
         reload_btn = QPushButton()
         reload_btn.setIcon(theme.icon("fa5s.sync"))
         reload_btn.setToolTip("Read the folder again, after its files changed.")
-        reload_btn.clicked.connect(self._reload)
+        reload_btn.clicked.connect(lambda: self._reload())
         help_btn = QPushButton()
         help_btn.setIcon(theme.icon("fa5s.question-circle"))
         help_btn.setToolTip("What the folder must contain.")
@@ -451,6 +499,14 @@ class HydroGeophysicsModule(BaseModule):
         self._data_status = QLabel("")
         self._data_status.setWordWrap(True)
         form.addRow(self._data_status)
+        # A ParFlow run's conversion to arrays (_convert_parflow).
+        self._convert_progress = QProgressBar()
+        self._convert_progress.setTextVisible(True)
+        self._convert_stop = StopButton(log=lambda text: self.log(text, "warn"),
+                                        what="The ParFlow conversion")
+        self._convert_row = progress_with_stop(self._convert_progress, self._convert_stop)
+        self._convert_row.setVisible(False)
+        form.addRow(self._convert_row)
         self._snapshot = QSpinBox()
         self._snapshot.setRange(0, 0)
         self._snapshot.setToolTip("The saved time of the model the surveys are simulated on.")
@@ -793,6 +849,8 @@ class HydroGeophysicsModule(BaseModule):
     # -- readiness and guidance ----------------------------------------------
     def _run_blocker(self) -> str:
         """What still stops a run, in a sentence; "" when it can run."""
+        if self._convert_worker is not None:
+            return "Wait for the ParFlow run to be converted (1)."
         if not self._data_loaded():
             return "Load a hydrologic model (1) to simulate surveys."
         if self._missing:
@@ -801,12 +859,21 @@ class HydroGeophysicsModule(BaseModule):
             return "Draw a survey line on the map (2)."
         if not self._collect_methods():
             return "Tick at least one survey (3)."
+        problems = self._spread_problems()
+        if problems:
+            return " ".join(problems) + " (3)"
+        problem = hydro_pipeline.range_problem(self._collect_methods(), self._collect_params())
+        if problem:
+            return problem + " (3)"
         return ""
 
     def _next_step(self) -> str:
         """The one thing to do now, for the line above the views."""
         if self._run_busy is not None:
             return "Simulating the surveys. This takes a minute or two."
+        if self._convert_worker is not None:
+            return ("Converting the ParFlow run to arrays. The map opens when it is done; "
+                    "a long run takes a few minutes.")
         if not self._data_loaded():
             return "Start by loading a hydrologic model: use the example or open a folder."
         if self._missing:
@@ -818,6 +885,9 @@ class HydroGeophysicsModule(BaseModule):
             return "Next: click the start and then the end of a survey line on the map."
         if not self._collect_methods():
             return "Next: tick the surveys to simulate (3, on the right)."
+        if self._spread_problems():
+            return ("A spread is longer than the line: draw a longer line, or use fewer or "
+                    "closer sensors (3, on the right).")
         if self._has_results:
             return ("Done: the results are on the Results tab. Change the line or the "
                     "surveys and simulate again to compare.")
@@ -843,7 +913,8 @@ class HydroGeophysicsModule(BaseModule):
         loaded = self._data_loaded()
         has_line = bool(self._point1 and self._point2)
         self._map_stack.setCurrentIndex(1 if loaded else 0)
-        self._guide.setVisible(loaded or self._run_busy is not None)
+        self._guide.setVisible(loaded or self._run_busy is not None
+                               or self._convert_worker is not None)
         self._guide.setText(self._next_step())
         for group in (self._line_group, self._methods_group, self._more_group):
             group.setEnabled(loaded)
@@ -877,15 +948,25 @@ class HydroGeophysicsModule(BaseModule):
     def _on_survey_changed(self, *_args) -> None:
         self._update_summaries()
         self._section_debounced.trigger()
+        self._sync_page()       # a spread that no longer fits stops the run
 
     def _line_length(self) -> Optional[float]:
         """The line's length in metres: the sampled one, or straight between the points."""
         if self._profile is not None:
             return float(np.asarray(self._profile["L_profile"], dtype=float)[-1])
         if self._point1 and self._point2:
-            return float(np.hypot(self._point2[0] - self._point1[0],
-                                  self._point2[1] - self._point1[1]))
+            dx, dy = self._cell_size
+            return float(np.hypot(dx * (self._point2[0] - self._point1[0]),
+                                  dy * (self._point2[1] - self._point1[1])))
         return None
+
+    def _spread_problems(self) -> List[str]:
+        """The ticked spreads that are longer than the line, each in a sentence."""
+        length = self._line_length()
+        if length is None:
+            return []
+        return hydro_pipeline.spread_problems(self._collect_methods(), self._collect_params(),
+                                              length)
 
     def _update_summaries(self) -> None:
         """Each survey in one line, and where each spread lies on the line."""
@@ -914,9 +995,9 @@ class HydroGeophysicsModule(BaseModule):
             label.setVisible(length is not None)
             if length is None:
                 continue
-            if span > length:
-                label.setText(f"The spread is {span:.0f} m, longer than the {length:.0f} m "
-                              f"line: use fewer or closer {what}.")
+            problem = hydro_pipeline.spread_problem(count, spacing, length, what)
+            if problem:
+                label.setText(problem)
                 theme.set_tone(label, "warn")
                 continue
             first = float(hydro_pipeline.sensor_positions(
@@ -934,6 +1015,98 @@ class HydroGeophysicsModule(BaseModule):
             return Path(self.state.hydro_data_dir)
         return None
 
+    def _arrays_dir(self) -> Optional[Path]:
+        """The folder the model's arrays are read from: the opened one, or its conversion."""
+        return self._bundle_dir or self._data_dir()
+
+    def _parflow_cache_root(self) -> Path:
+        """Where ParFlow runs are converted to: the project's scratch folder."""
+        try:
+            return self.state.ensure_results_store().scratch_dir(self.module_key)
+        except Exception:  # noqa: BLE001 - a read-only project
+            import tempfile
+
+            return Path(tempfile.gettempdir()) / "PyHydroGeophysX" / "hydro_bundles"
+
+    def _convert_parflow(self, folder: Path) -> None:
+        """Convert the opened folder's ParFlow run to arrays, once, off the UI thread.
+
+        A long run's conversion reads every saturation file and takes minutes,
+        and even a run converted before has its folder listed again, so it runs
+        on a worker while the page stays usable; the model is shown when it is
+        done (_on_parflow_converted).
+        """
+        worker = TaskWorker(_parflow_arrays, folder, self._parflow_cache_root(),
+                            with_log=True, with_cancel=True)
+        worker.logged.connect(lambda message, w=worker: self._on_parflow_progress(w, message))
+        worker.succeeded.connect(
+            lambda bundle, w=worker: self._on_parflow_converted(w, folder, bundle, ""))
+        worker.failed.connect(lambda message, w=worker: self._on_parflow_converted(
+            w, folder, None, f"Could not read the ParFlow run: {message}"))
+        worker.finished.connect(lambda w=worker: self._on_parflow_finished(w, folder))
+        self._convert_worker = self.register_worker(worker, activity="Reading the ParFlow run")
+        self._data_status.setText(f"<b>Reading {folder.name}</b><br>A ParFlow run is "
+                                  "converted to arrays once; the map opens when it is done.")
+        self._data_status.setToolTip(str(folder))
+        theme.set_tone(self._data_status, None)
+        self._snapshot.setEnabled(False)
+        self._convert_progress.setRange(0, 0)       # busy until the first time step is in
+        self._convert_progress.setFormat("")
+        self._convert_row.setVisible(True)
+        self._convert_stop.attach(worker)
+        self._sync_page()
+        worker.start()
+
+    def _on_parflow_progress(self, worker: TaskWorker, message: str) -> None:
+        match = re.match(r"^(\d+)/(\d+)$", str(message))
+        if worker is not self._convert_worker or match is None:
+            return
+        done, total = int(match.group(1)), int(match.group(2))
+        self._on_worker_progress(worker, done, total, "Converting the ParFlow run")
+        self._convert_progress.setRange(0, total)
+        self._convert_progress.setValue(done)
+        self._convert_progress.setFormat(f"Time step {done} of {total}")
+
+    def _on_parflow_converted(self, worker: TaskWorker, folder: Path,
+                              bundle: Optional[Path], problem: str) -> None:
+        """Show the model of a finished conversion, unless another load was asked for since."""
+        if worker is not self._convert_worker or self._reload_pending:
+            return                                  # _on_parflow_finished starts that load
+        self._end_conversion()
+        self._bundle_dir = bundle
+        self._load_problem = problem
+        run = (hydro_bundle.read_grid(bundle).get("run_name") if bundle is not None
+               else hydro_bundle.parflow_run_name(folder) if problem else None)
+        self._show_model(folder, run)
+
+    def _on_parflow_finished(self, worker: TaskWorker, folder: Path) -> None:
+        """A conversion's thread has ended: start the load asked for meanwhile, if any."""
+        if worker is not self._convert_worker:
+            return                                  # its model is on the page already
+        self._end_conversion()
+        if self._reload_pending:
+            self._reload_pending = False
+            self._reload()
+            return
+        # Stopped before it finished: by its Stop button, or the window closing.
+        self._load_problem = ("The ParFlow run was not converted: it was stopped. Press "
+                              "the reload button to convert it.")
+        self._show_model(folder, hydro_bundle.parflow_run_name(folder))
+
+    def _end_conversion(self) -> None:
+        self._convert_worker = None
+        self._convert_row.setVisible(False)
+        self._convert_stop.detach()
+
+    def _confirm_data_source(self, source: str) -> None:
+        """Take the folder the user chose as the data source, once its model is on the page."""
+        if not self._data_loaded():
+            return
+        self._agent_data_source_confirmed = True
+        self._agent_data_source = source
+        if source == "example":
+            self._apply_example_profile()
+
     def _use_context_data(self) -> None:
         self._agent_data_source_confirmed = False
         self._agent_data_source = ""
@@ -943,14 +1116,8 @@ class HydroGeophysicsModule(BaseModule):
             if self._manual_dir is None:
                 self.log(io_utils.missing_example_message(
                     "The MODFLOW catchment example", _EXAMPLE_HYDRO), "warn")
-        self._reload()
-        if self._data_loaded():
-            self._agent_data_source_confirmed = True
-            self._agent_data_source = (
-                "project_context" if self.state.hydro_data_dir is not None else "example"
-            )
-            if self._agent_data_source == "example":
-                self._apply_example_profile()
+        source = "project_context" if self.state.hydro_data_dir is not None else "example"
+        self._reload(then=lambda: self._confirm_data_source(source))
 
     def _example_data_dir(self) -> Optional[Path]:
         """Locate the bundled MODFLOW catchment grids for standalone launches.
@@ -1015,25 +1182,35 @@ class HydroGeophysicsModule(BaseModule):
             self._agent_data_source_confirmed = False
             self._agent_data_source = ""
             self._manual_dir = path
-            self._reload()
-            if self._data_loaded():
-                self._agent_data_source_confirmed = True
-                self._agent_data_source = "user_data"
+            self._reload(then=lambda: self._confirm_data_source("user_data"))
 
-    def _reload(self) -> None:
+    def _reload(self, then: Optional[Callable[[], None]] = None, wait: bool = False) -> None:
+        """Load the opened folder's model; ``then()`` runs once it is on the page.
+
+        A folder of arrays loads at once. A ParFlow run folder is converted on
+        a worker (_convert_parflow) while the page stays usable; with ``wait``
+        this returns only once the model is on the page, for the assistant's
+        actions, which report what loaded. A ``then`` replaces that of a load
+        still under way; without one, that one is kept.
+        """
+        if then is not None:
+            self._after_load = then
+        if self._convert_worker is not None:
+            # Both could write the same converted arrays: the conversion under
+            # way stops at its next time step, then this load starts
+            # (_on_parflow_finished).
+            self._reload_pending = True
+            self._convert_worker.cancel()
+            self._data_status.setText("Stopping the ParFlow conversion under way…")
+        else:
+            self._start_load()
+        if wait and self._convert_worker is not None:
+            loop = QEventLoop()
+            self._load_waiters.append(loop)
+            loop.exec()
+
+    def _start_load(self) -> None:
         data_dir = self._data_dir()
-        self._wc = self._por = self._top = self._bot = None
-        self._inactive = None
-        self._missing = []
-        if data_dir is None or not Path(data_dir).exists():
-            self._data_status.setText(
-                "No model loaded. Open a folder with Watercontent.npy, Porosity.npy, "
-                "top.npy and bot.npy, or use the example.")
-            theme.set_tone(self._data_status, None)
-            self._snapshot_range.setText("")
-            self._sync_page()
-            return
-        files = hydro_pipeline.find_hydro_files(Path(data_dir))
         # These stay memory-mapped for as long as the module holds them, which is
         # what keeps a multi-gigabyte water-content array off the heap. The cost
         # is that Windows will not let anything overwrite a mapped file, so a
@@ -1041,6 +1218,29 @@ class HydroGeophysicsModule(BaseModule):
         # Releasing them here makes reloading the same folder work; the reference
         # count is what closes the map, so this has to happen before reassigning.
         self._release_hydro_arrays()
+        self._inactive = None
+        self._missing = []
+        self._bundle_dir = None
+        self._cell_size = (1.0, 1.0)
+        self._load_problem = ""
+        if data_dir is None or not Path(data_dir).exists():
+            self._data_status.setText(
+                "No model loaded. Open a ParFlow run folder or a folder with "
+                "Watercontent.npy, Porosity.npy, top.npy and bot.npy, or use the example.")
+            theme.set_tone(self._data_status, None)
+            self._snapshot_range.setText("")
+            self._sync_page()
+            self._finish_load()
+            return
+        if any(hydro_pipeline.find_hydro_files(Path(data_dir)).values()):
+            self._show_model(Path(data_dir), None)
+        else:
+            self._convert_parflow(Path(data_dir))
+
+    def _show_model(self, data_dir: Path, parflow_run: Optional[str]) -> None:
+        """Put the model of ``data_dir`` on the page: its arrays, or its ParFlow run's conversion."""
+        files = hydro_pipeline.find_hydro_files(self._bundle_dir or data_dir)
+        self._cell_size = hydro_bundle.read_cell_size(self._bundle_dir or data_dir)
         self._wc = self._safe_load(files["water_content"], mmap=True)
         self._por = self._safe_load(files["porosity"], mmap=True)
         self._top = self._safe_load(files["top"], mmap=True)
@@ -1067,18 +1267,35 @@ class HydroGeophysicsModule(BaseModule):
 
         example = self._example_data_dir()
         same = example is not None and Path(example).resolve() == Path(data_dir).resolve()
-        name = "Example: MODFLOW catchment model" if same else f"Folder: {Path(data_dir).name}"
+        folder = Path(data_dir).name
+        if same:
+            name = "Example: MODFLOW catchment model"
+        elif parflow_run:
+            name = f"ParFlow run {parflow_run}" + ("" if folder == parflow_run else f" in {folder}")
+        else:
+            name = f"Folder: {folder}"
         lines = [f"<b>{name}</b>"]
         if grid is not None:
             lines.append(f"{n_times} time step{'s' if n_times != 1 else ''} · "
                          f"{n_layers} layers · {grid[0]} × {grid[1]} cells")
-        if self._missing:
+        if self._bundle_dir is not None:
+            lines.append(self._parflow_geometry_note())
+        if self._load_problem:
+            lines.append(self._load_problem)
+        elif self._missing:
             lines.append(f"Missing: {', '.join(self._missing)} (see the ? button).")
         self._data_status.setText("<br>".join(lines))
         self._data_status.setToolTip(str(data_dir))
         theme.set_tone(self._data_status, "warn" if self._missing else None)
-        self.log(f"Loaded hydro data from {data_dir}",
-                 "success" if not self._missing else "warn")
+        if not self._data_loaded():
+            self.log(self._load_problem or (
+                f"No hydrologic model in {data_dir}: it has none of "
+                f"{', '.join(self._missing)} and is not a ParFlow run folder."), "warn")
+        else:
+            self.log(f"Loaded hydro data from {data_dir}"
+                     + (f" (ParFlow run {parflow_run}, converted to {self._bundle_dir})"
+                        if self._bundle_dir is not None else ""),
+                     "success" if not self._missing else "warn")
 
         # A line from an earlier model is kept only if it still fits this one.
         if self._point1 and self._point2 and grid is not None:
@@ -1090,13 +1307,36 @@ class HydroGeophysicsModule(BaseModule):
                 self._clear_profile()
         self._update_display()
         self._sync_page()
+        self._finish_load()
+
+    def _finish_load(self) -> None:
+        """The load asked for is over: run what waited for it (_reload)."""
+        then, self._after_load = self._after_load, None
+        if then is not None:
+            then()
+        waiters, self._load_waiters = self._load_waiters, []
+        for loop in waiters:
+            loop.quit()
+
+    def _parflow_geometry_note(self) -> str:
+        """The converted run's cell sizes and saved times, read from its grid file."""
+        grid = hydro_bundle.read_grid(self._bundle_dir)
+        if not grid:
+            return ""
+        thickness = grid.get("layer_thickness")
+        layers = (f"layers {float(thickness):g} m thick" if isinstance(thickness, (int, float))
+                  else "layer thicknesses from its dz_mult file")
+        times = grid.get("parflow_timesteps") or []
+        saved = f" · ParFlow outputs {times[0]}–{times[-1]}" if len(times) > 1 else ""
+        return (f"Cells {grid.get('dx', 1):.4g} × {grid.get('dy', 1):.4g} m, {layers} "
+                f"(from the run's files){saved}")
 
     def _release_hydro_arrays(self) -> None:
         """Drop the memory-mapped hydro arrays so their file handles close.
 
         A numpy memmap closes when its last reference goes, so clearing the
-        attributes is the release. gc.collect covers the case where a plot or a
-        slice still holds one, which would otherwise keep the file locked.
+        attributes is the release; the map holds copies (_update_display).
+        gc.collect frees a reference cycle that may still hold one.
         """
         import gc
 
@@ -1146,16 +1386,19 @@ class HydroGeophysicsModule(BaseModule):
         self._layer_row.setEnabled(var in _LAYERED_VARS)
         arr2d = None
         layer = self._layer.value()
+        # Copies: the map keeps the array it is given, and a view of a memmap
+        # would keep its file mapped after _release_hydro_arrays (Windows then
+        # refuses to rewrite it when the run is converted again).
         try:
             if var == "Water content" and self._wc is not None:
                 w = self._wc[self._snapshot.value()] if self._wc.ndim == 4 else self._wc
-                arr2d = np.asarray(w[min(layer, w.shape[0] - 1)], dtype=float)
+                arr2d = np.array(w[min(layer, w.shape[0] - 1)], dtype=float)
             elif var == "Porosity" and self._por is not None:
-                arr2d = np.asarray(self._por[min(layer, self._por.shape[0] - 1)], dtype=float)
+                arr2d = np.array(self._por[min(layer, self._por.shape[0] - 1)], dtype=float)
             elif var == "Ground surface" and self._top is not None:
-                arr2d = np.asarray(self._top, dtype=float)
+                arr2d = np.array(self._top, dtype=float)
             elif var == "Layer bottom" and self._bot is not None:
-                arr2d = np.asarray(self._bot[min(layer, self._bot.shape[0] - 1)], dtype=float)
+                arr2d = np.array(self._bot[min(layer, self._bot.shape[0] - 1)], dtype=float)
         except Exception as exc:  # noqa: BLE001
             self.log(f"Display update failed: {exc}", "error")
             return
@@ -1225,7 +1468,8 @@ class HydroGeophysicsModule(BaseModule):
         self._sync_page()
 
     def _update_preview(self) -> None:
-        if not (self._point1 and self._point2):
+        # No model while a ParFlow run converts: the line waits for it.
+        if not (self._point1 and self._point2) or not self._data_loaded():
             return
         # Capture params on the UI thread; extract the profile off-thread.
         params = self._collect_params()
@@ -1246,6 +1490,7 @@ class HydroGeophysicsModule(BaseModule):
         self._profile = profile
         self._update_summaries()
         self._draw_section()
+        self._sync_page()
 
     def _clear_profile(self) -> None:
         if not (self._point1 or self._point2 or self._profile or self._line_started):
@@ -1431,7 +1676,7 @@ class HydroGeophysicsModule(BaseModule):
         return {
             "snapshot_index": self._snapshot.value(),
             "num_samples": self._num_samples.value(),
-            "hydro_data_dir": str(self._data_dir()) if self._data_dir() else "",
+            "hydro_data_dir": str(self._arrays_dir()) if self._arrays_dir() else "",
             "output_dir": str(out_dir) if out_dir else "",
             "seed": self._seed.value(),
             "mesh": {
@@ -1544,7 +1789,7 @@ class HydroGeophysicsModule(BaseModule):
         params = self._collect_params()
         methods = self._collect_methods()
         seed = int(params.pop("seed"))
-        data_dir = self._data_dir()
+        data_dir = self._arrays_dir()
         params.pop("hydro_data_dir", None)
         params.pop("output_dir", None)
         try:
@@ -1561,7 +1806,8 @@ class HydroGeophysicsModule(BaseModule):
         if data_dir is not None:
             present = {
                 filename: data_dir / filename
-                for filename in ("Watercontent.npy", "Porosity.npy", "top.npy", "bot.npy")
+                for filename in ("Watercontent.npy", "Porosity.npy", "top.npy", "bot.npy",
+                                 hydro_bundle.GRID_FILE)
                 if (data_dir / filename).is_file()
             }
             if present:
@@ -1646,6 +1892,13 @@ class HydroGeophysicsModule(BaseModule):
         self._run_status.setText("Finished. The results are on the Results tab.")
         theme.set_tone(self._run_status, "ok")
         result["selected_points"] = [self._point1, self._point2]
+        self._finished_runs.append({
+            "snapshot_index": result.get("snapshot_index"),
+            "methods": list(result.get("methods") or []),
+            "selected_points": result["selected_points"],
+            "output_dir": str(result.get("output_dir") or ""),
+            "data_files": [str(p) for p in result.get("data_paths") or []],
+        })
         self.report_result(result)
         self._populate_results(result)
         self._go_to(5)
@@ -1723,7 +1976,8 @@ class HydroGeophysicsModule(BaseModule):
                 {"name": "run", "args": {},
                  "desc": "Run hydro -> geophysics forward modeling (needs data, profile, methods)."},
                 {"name": "get_status", "args": {},
-                 "desc": "Report readiness and the last result status."},
+                 "desc": ("Report readiness, the last result status, and every finished run "
+                          "(time step, methods, output folder, data files).")},
             ],
         }
 
@@ -1762,7 +2016,9 @@ class HydroGeophysicsModule(BaseModule):
                   or inputs.get("hydro_model"))
         if not folder or not Path(str(folder)).is_dir():
             return ""
-        if not self._agent_set_data_dir(str(folder)).get("loaded"):
+        # Not waited for: a ParFlow run converts while the run goes on.
+        opened = self._agent_set_data_dir(str(folder), wait=False)
+        if not (opened.get("loaded") or opened.get("loading")):
             return ""
         return Path(str(folder)).name
 
@@ -1785,6 +2041,7 @@ class HydroGeophysicsModule(BaseModule):
             "run_blocked_because": self._run_blocker(),
             "last_result_status": last.get("status"),
             "last_run_problem": self._run_problem,
+            "finished_runs": list(self._finished_runs),
         }
 
     def _agent_use_example_data(self) -> Dict[str, Any]:
@@ -1794,17 +2051,14 @@ class HydroGeophysicsModule(BaseModule):
         if example_dir is None:
             return {"status": "failed", "error": "Bundled example hydro data were not found."}
         self._manual_dir = example_dir
-        self._reload()
+        self._reload(then=lambda: self._confirm_data_source("example"), wait=True)
         loaded = self._data_loaded()
-        if loaded:
-            self._agent_data_source_confirmed = True
-            self._agent_data_source = "example"
-            self._apply_example_profile()
         return {"status": "ok" if loaded else "failed",
                 "data_dir": str(self._data_dir() or ""), "loaded": loaded,
                 "data_source": self._agent_data_source}
 
-    def _agent_set_data_dir(self, path: Any) -> Dict[str, Any]:
+    def _agent_set_data_dir(self, path: Any, wait: bool = True) -> Dict[str, Any]:
+        """Open ``path``; without ``wait``, a ParFlow run is still converting on return ("loading")."""
         self._agent_data_source_confirmed = False
         self._agent_data_source = ""
         if not path:
@@ -1813,15 +2067,17 @@ class HydroGeophysicsModule(BaseModule):
         if not data_dir.is_dir():
             return {"status": "failed", "error": f"Hydro data folder does not exist: {data_dir}"}
         self._manual_dir = data_dir
-        self._reload()
+        self._reload(then=lambda: self._confirm_data_source("user_data"), wait=wait)
+        if self._convert_worker is not None:
+            return {"status": "ok", "data_dir": str(data_dir), "loaded": False,
+                    "loading": True, "data_source": ""}
         loaded = self._data_loaded()
-        if loaded:
-            self._agent_data_source_confirmed = True
-            self._agent_data_source = "user_data"
         return {"status": "ok" if loaded else "failed",
                 "data_dir": str(self._data_dir() or ""), "loaded": loaded,
                 "data_source": self._agent_data_source,
-                **({} if loaded else {"error": "No usable hydro arrays were found in the folder."})}
+                **({} if loaded else {"error": self._load_problem or (
+                    "No usable hydro arrays were found in the folder, and it is not a "
+                    "ParFlow run folder.")})}
 
     def _agent_require_data_source(self) -> Optional[Dict[str, Any]]:
         """Return an agent-facing checkpoint until the user chooses the data source."""
@@ -1944,39 +2200,39 @@ class HydroGeophysicsModule(BaseModule):
         # The page shows noise and errors in %, and short times in ms; the
         # assistant speaks the pipeline's fractions and seconds.
         def percent(box):
-            return lambda v: box.setValue(float(v) * 100.0)
+            return lambda v: set_in_range(box, v, scale=100.0)
 
         def millis(box):
-            return lambda v: box.setValue(float(v) * 1000.0)
+            return lambda v: set_in_range(box, v, scale=1000.0)
 
         handlers = {
-            "snapshot_index": lambda v: self._snapshot.setValue(int(v)),
-            "num_samples": lambda v: self._num_samples.setValue(int(v)),
-            "seed": lambda v: self._seed.setValue(int(v)),
-            "ert.num_electrodes": lambda v: self._ert_count.setValue(int(v)),
-            "ert.electrode_spacing": lambda v: self._ert_spacing.setValue(float(v)),
-            "ert.electrode_start": lambda v: self._ert_start.setValue(float(v)),
+            "snapshot_index": lambda v: set_in_range(self._snapshot, v, int),
+            "num_samples": lambda v: set_in_range(self._num_samples, v, int),
+            "seed": lambda v: set_in_range(self._seed, v, int),
+            "ert.num_electrodes": lambda v: set_in_range(self._ert_count, v, int),
+            "ert.electrode_spacing": lambda v: set_in_range(self._ert_spacing, v),
+            "ert.electrode_start": lambda v: set_in_range(self._ert_start, v),
             "ert.scheme_name": set_scheme,
             "ert.noise_level": percent(self._ert_noise),
             "ert.rel_error": percent(self._ert_rel),
-            "ert.abs_error": lambda v: self._ert_abs.setValue(float(v)),
-            "srt.num_sensors": lambda v: self._srt_count.setValue(int(v)),
-            "srt.sensor_spacing": lambda v: self._srt_spacing.setValue(float(v)),
-            "srt.sensor_start": lambda v: self._srt_start.setValue(float(v)),
-            "srt.shot_distance": lambda v: self._srt_shot.setValue(int(v)),
+            "ert.abs_error": lambda v: set_in_range(self._ert_abs, v),
+            "srt.num_sensors": lambda v: set_in_range(self._srt_count, v, int),
+            "srt.sensor_spacing": lambda v: set_in_range(self._srt_spacing, v),
+            "srt.sensor_start": lambda v: set_in_range(self._srt_start, v),
+            "srt.shot_distance": lambda v: set_in_range(self._srt_shot, v, int),
             "srt.noise_level": percent(self._srt_noise),
             "srt.noise_abs": millis(self._srt_noise_abs),
             "tdem.t_min_s": millis(self._tdem_tmin),
             "tdem.t_max_s": millis(self._tdem_tmax),
-            "tdem.n_gates": lambda v: self._tdem_ngates.setValue(int(v)),
+            "tdem.n_gates": lambda v: set_in_range(self._tdem_ngates, v, int),
             "tdem.noise_level": percent(self._tdem_noise),
-            "fdem.f_min_hz": lambda v: self._fdem_fmin.setValue(float(v)),
-            "fdem.f_max_hz": lambda v: self._fdem_fmax.setValue(float(v)),
-            "fdem.n_freqs": lambda v: self._fdem_nfreq.setValue(int(v)),
+            "fdem.f_min_hz": lambda v: set_in_range(self._fdem_fmin, v),
+            "fdem.f_max_hz": lambda v: set_in_range(self._fdem_fmax, v),
+            "fdem.n_freqs": lambda v: set_in_range(self._fdem_nfreq, v, int),
             "fdem.noise_level": percent(self._fdem_noise),
-            "gravity.sensor_height": lambda v: self._grav_sensor_h.setValue(float(v)),
+            "gravity.sensor_height": lambda v: set_in_range(self._grav_sensor_h, v),
             "gravity.noise_level": percent(self._grav_noise),
-            "em_stations": lambda v: self._em_stations.setValue(int(v)),
+            "em_stations": lambda v: set_in_range(self._em_stations, v, int),
         }
         applied: Dict[str, Any] = {}
         ignored: Dict[str, str] = {}

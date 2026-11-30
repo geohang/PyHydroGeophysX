@@ -286,8 +286,8 @@ from the Jacobian and the inversion's own data and model weights
 (``ERTInversion(posterior_std=True)``, ``result.model_log_std``;
 :func:`PyHydroGeophysX.uncertainty.regularized_posterior_std`; Tarantola,
 2005; Aster et al., 2018). The water content's standard deviation then carries
-both parts. Time-lapse runs, and meshes above 6000 cells, draw the parameters
-only.
+both parts. Time-lapse runs, and meshes above 12,000 cells, draw the
+parameters only.
 
 The linearised part leaves out the smoothing of sharp boundaries, which a
 smoothness prior cannot describe. A layered synthetic with the truth known

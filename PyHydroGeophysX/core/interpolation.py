@@ -1,11 +1,102 @@
 """
 Interpolation utilities for geophysical data processing.
 """
+import hashlib
+import threading
+from collections import OrderedDict
 from typing import Any, List, Optional, Tuple, Union
 
 import numpy as np
 from scipy.interpolate import griddata
 from scipy.ndimage import map_coordinates
+
+
+# ---------------------------------------------------------------------------
+# griddata with the geometry kept between calls
+# ---------------------------------------------------------------------------
+#: Triangulations and nearest-point indices of recent (points, targets) sets,
+#: as ``key: (geometry, bytes)``, the oldest let go first. The budget bounds
+#: what a long-running process (the studio) holds on to; a geometry larger
+#: than all of it is not kept, and griddata's cost is paid every call.
+_KEPT_GEOMETRY: "OrderedDict[str, Tuple[Any, int]]" = OrderedDict()
+_KEPT_GEOMETRY_LOCK = threading.Lock()
+_KEPT_GEOMETRY_BYTES = 256 * 1024**2
+
+
+def _geometry_key(points: np.ndarray, xi: np.ndarray, method: str) -> str:
+    digest = hashlib.blake2b(digest_size=20)
+    for array in (points, xi):
+        digest.update(np.asarray(array.shape, dtype=np.int64).tobytes())
+        digest.update(array.tobytes())
+    digest.update(method.encode())
+    return digest.hexdigest()
+
+
+def _coordinate_rows(coords: Any) -> Optional[np.ndarray]:
+    """Coordinates as an (n, dims) float array, from such an array or a tuple
+    of 1-D coordinate arrays; ``None`` for any other form."""
+    if isinstance(coords, tuple):
+        if not coords or any(np.ndim(c) != 1 for c in coords):
+            return None
+        return np.ascontiguousarray(np.column_stack(coords), dtype=float)
+    array = np.asarray(coords, dtype=float)
+    return np.ascontiguousarray(array) if array.ndim == 2 else None
+
+
+def _kept_griddata(points: Any, values: Any, xi: Any, method: str = "linear") -> np.ndarray:
+    """``scipy.interpolate.griddata(points, values, xi, method)``, the same
+    numbers, with the geometry kept for the next call.
+
+    A series of time steps interpolates new values between the same points
+    and targets every step, and griddata triangulates the points again each
+    time: on a 10,800-cell profile mesh that was 55 ms of a 56 ms step.
+    Here the triangulation ('linear') or the nearest point of each target
+    ('nearest') is kept for the last few point and target sets, and each call
+    evaluates scipy's own interpolators on it, so the values are griddata's,
+    bit for bit. ``points`` and ``xi`` are finite (n, 2) or (n, 3) arrays or
+    tuples of coordinate arrays, ``values`` real; other cases are handed to
+    griddata.
+    """
+    if method not in ("linear", "nearest"):
+        return griddata(points, values, xi, method=method)
+    pts, targets = _coordinate_rows(points), _coordinate_rows(xi)
+    vals = np.asarray(values)
+    if (pts is None or targets is None or pts.shape[1] not in (2, 3)
+            or targets.shape[1] != pts.shape[1] or vals.shape != (pts.shape[0],)
+            or not np.issubdtype(vals.dtype, np.floating)
+            or not np.isfinite(pts).all() or not np.isfinite(targets).all()):
+        return griddata(points, values, xi, method=method)
+    from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
+    from scipy.spatial import Delaunay
+
+    key = _geometry_key(pts, targets, method)
+    with _KEPT_GEOMETRY_LOCK:
+        entry = _KEPT_GEOMETRY.get(key)
+        if entry is not None:
+            _KEPT_GEOMETRY.move_to_end(key)
+    if entry is not None:
+        kept = entry[0]
+    else:
+        if method == "linear":
+            kept = Delaunay(pts)
+            # computed now, before the triangulation is shared
+            size = sum(np.asarray(part).nbytes for part in (
+                kept.points, kept.simplices, kept.neighbors, kept.equations, kept.transform))
+        else:
+            # scipy's own nearest interpolator, given each point's index as
+            # its value, picks the point griddata picks.
+            kept = NearestNDInterpolator(pts, np.arange(pts.shape[0], dtype=float))(targets)
+            kept = kept.astype(np.intp)
+            size = kept.nbytes
+        size += targets.nbytes
+        if size <= _KEPT_GEOMETRY_BYTES:
+            with _KEPT_GEOMETRY_LOCK:
+                _KEPT_GEOMETRY[key] = (kept, size)
+                while sum(held for _, held in _KEPT_GEOMETRY.values()) > _KEPT_GEOMETRY_BYTES:
+                    _KEPT_GEOMETRY.popitem(last=False)
+    if method == "linear":
+        return LinearNDInterpolator(kept, vals)(targets)
+    return np.asarray(vals, dtype=float)[kept]
 
 
 # ---------------------------------------------------------------------------
@@ -293,18 +384,18 @@ def interpolate_to_mesh(
     for marker in layer_markers:
         # Restrict interpolation to matching source/mesh layers; use nearest
         # values where the linear interpolation lies outside the convex hull.
-        grid_z1 = griddata((L_profile_new[ID==marker].ravel(),Depth[ID==marker].ravel()- maxele), property_values[ID==marker].ravel(), (mesh_x[mesh_markers==marker], mesh_y[mesh_markers==marker]), method='linear')
+        # The triangulation and nearest points are kept between calls, since
+        # a time series interpolates on the same geometry every step.
+        source = (L_profile_new[ID==marker].ravel(), Depth[ID==marker].ravel() - maxele)
+        cells = (mesh_x[mesh_markers==marker], mesh_y[mesh_markers==marker])
+        values = property_values[ID==marker].ravel()
+        grid_z1 = _kept_griddata(source, values, cells, method='linear')
         temp_ID = np.isnan(grid_z1)
-        grid_z2 = griddata((L_profile_new[ID==marker].ravel(),Depth[ID==marker].ravel()- maxele), property_values[ID==marker].ravel(), (mesh_x[mesh_markers==marker], mesh_y[mesh_markers==marker]), method='nearest')
-        grid_z1[temp_ID] = grid_z2[temp_ID]
+        if temp_ID.any():
+            grid_z2 = _kept_griddata(source, values, cells, method='nearest')
+            grid_z1[temp_ID] = grid_z2[temp_ID]
         result[mesh_markers==marker] = grid_z1.copy()
 
-
-
-
-
-
-    
     return result
 
 

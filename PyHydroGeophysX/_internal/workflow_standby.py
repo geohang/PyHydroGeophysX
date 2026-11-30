@@ -15,6 +15,10 @@ cancelled by ending it; a crash ends that run only; everything the run
 allocated goes back when it exits. One run per process is what keeps a run
 from inheriting whatever the previous one left behind.
 
+Before a run, the studio may send ``{"warm": "gpu"}`` (or start the process
+with ``--gpu``): it then loads ADTLERT's GPU libraries too (:data:`GPU_MODULES`)
+and goes on waiting.
+
 Only third-party libraries are loaded ahead. PyHydroGeophysX's own modules are
 imported by the run, so a module edited while the studio is open is the one the
 next run uses, as it was when every run started from nothing. End of input
@@ -58,6 +62,19 @@ WARM_MODULES = (
 )
 
 
+#: Loaded ahead as well, after those, when the studio asks: what an ADTLERT run
+#: imports, 1.6 s of its start and 500 MB while the process waits. The studio
+#: asks only once ADTLERT has passed its checks there.
+GPU_MODULES = (
+    "torch",
+    "adtlert",
+    "adtlert.forward",
+    "adtlert.inversion",
+    "nvmath.sparse.advanced",
+    "cuda.core",
+)
+
+
 def warm_up(modules=WARM_MODULES) -> list:
     """Import ``modules``, quietly; returns those that could not be.
 
@@ -84,17 +101,30 @@ def warm_up(modules=WARM_MODULES) -> list:
     return missing
 
 
+def _gpu_modules() -> tuple:
+    """:data:`GPU_MODULES`, with ADTLERT's precision set first: ADTLERT reads it
+    at import, and a run sets the same before importing it
+    (``inversion.ert_inversion._enable_adtlert_float64``)."""
+    os.environ["ADTLERT_ENABLE_FLOAT64"] = "1"
+    return GPU_MODULES
+
+
 def main() -> int:
     # ``python -m`` puts the directory it started in first on the path. Nothing
     # loaded ahead is to be found there, and a run started in its own directory
     # has that one first instead - so it is off the path until a run arrives.
     if sys.path and sys.path[0] in ("", os.getcwd()):
         sys.path.pop(0)
-    warm_up()
-    line = sys.stdin.readline()
-    if not line.strip():
-        return 0                      # retired, or the studio has gone
-    job = json.loads(line)
+    warm_up(WARM_MODULES + (_gpu_modules() if "--gpu" in sys.argv[1:] else ()))
+    while True:
+        line = sys.stdin.readline()
+        if not line.strip():
+            return 0                  # retired, or the studio has gone
+        job = json.loads(line)
+        if job.get("warm") != "gpu":
+            break
+        warm_up(_gpu_modules())       # asked for while it waits
+
     cwd = str(job["cwd"])
     os.chdir(cwd)
     sys.path.insert(0, cwd)

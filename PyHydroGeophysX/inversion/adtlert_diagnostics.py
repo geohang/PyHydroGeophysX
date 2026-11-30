@@ -141,7 +141,11 @@ def main(argv=None):
             versions[name] = None
     report = {"python": sys.executable, "python_version": sys.version,
               "source": PyHydroGeophysX.__file__, "platform": sys.platform,
-              "versions": versions, "stages": {}}
+              "versions": versions,
+              # Set on import where conda-forge's MKL would otherwise start a
+              # second OpenMP runtime beside Torch's (_internal.openmp).
+              "mkl_threading_layer": os.environ.get("MKL_THREADING_LAYER"),
+              "stages": {}}
     for stage in STAGES:
         report["stages"][stage] = run_stage(stage, args.timeout)
         print(f"{stage}: {'PASS' if report['stages'][stage]['ok'] else 'FAIL'}", flush=True)

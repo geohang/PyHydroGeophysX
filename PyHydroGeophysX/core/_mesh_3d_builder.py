@@ -18,6 +18,7 @@ without a display. ``generate_mesh`` is the single high-level entry point.
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -61,12 +62,28 @@ def topography_function(config: Dict[str, Any]) -> Callable[[float, float], floa
         "np": np, "sin": np.sin, "cos": np.cos, "exp": np.exp,
         "sqrt": np.sqrt, "abs": abs, "pi": np.pi,
     }
+    # Checked here, once: a typo used to make every elevation 0 without a word.
+    try:
+        tree = ast.parse(expr, mode="eval")
+        unknown = sorted({node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+                         - set(allowed) - {"x", "y"})
+        if unknown:
+            raise NameError(f"unknown name {', '.join(unknown)}; only x, y and "
+                            f"{', '.join(allowed)} may be used")
+        code = compile(tree, "<topography>", "eval")
+    except (SyntaxError, NameError) as exc:
+        raise ValueError(f"Custom topography z = {expr!r} cannot be used: {exc}") from None
 
     def _custom_topography(x, y):
         try:
-            return float(eval(expr, {"__builtins__": {}}, {**allowed, "x": x, "y": y}))  # noqa: S307
-        except Exception:
-            return 0.0
+            z = float(eval(code, {"__builtins__": {}}, {**allowed, "x": x, "y": y}))  # noqa: S307
+        except Exception as exc:  # noqa: BLE001 - e.g. a math error at this point
+            raise ValueError(f"Custom topography z = {expr!r} fails at x={x:g}, y={y:g}: "
+                             f"{exc}") from None
+        if not np.isfinite(z):
+            raise ValueError(f"Custom topography z = {expr!r} is not finite at "
+                             f"x={x:g}, y={y:g}.")
+        return z
 
     return _custom_topography
 
@@ -126,7 +143,18 @@ def read_sensor_table(path: Any):
     """
     from PyHydroGeophysX.data_processing.table_io import read_electrode_table
 
-    coords, elevation, how = read_electrode_table(path)
+    source = Path(path)
+    if source.is_dir():
+        raise ValueError(f"{source.name} is a folder; give a table of sensor positions.")
+    try:
+        coords, elevation, how = read_electrode_table(path)
+    except UnicodeDecodeError:
+        raise ValueError(f"{source.name} is not a text table (a binary file, such as "
+                         "SEG-Y or instrument data); give a table of sensor positions.") from None
+    except ValueError as exc:
+        raise ValueError(f"{source.name} could not be read as sensor positions ({exc}). A "
+                         "sensor table has one row per sensor: x, y and z, with or without "
+                         "a header such as Cable,Elec,X,Y,Z.") from None
     if coords.shape[1] == 2:
         positions = np.column_stack([coords[:, 0], np.zeros(len(coords)), elevation])
     else:

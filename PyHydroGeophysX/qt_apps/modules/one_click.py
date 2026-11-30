@@ -59,6 +59,68 @@ def _finish_message(status, warnings, incomplete):
     return head + ''.join(f'\n• {warning}' for warning in warnings)
 
 
+#: Roles whose input is one file, never a folder. (A TDEM survey, MT sites or a
+#: GPR line may be a folder of files, so those are not listed.)
+_FILE_ROLES = ('data_file', 'time_lapse_files', 'electrode_file', 'seismic_file',
+               'raw_seismic_file', 'gravmag_file', 'topography_file', 'basemap_file',
+               'geophone_file', 'reference_file')
+
+#: The kind of file each of these roles takes, and the role a file of each kind belongs to.
+_ROLE_KIND = {'data_file': 'ert', 'time_lapse_files': 'ert', 'seismic_file': 'travel_time',
+              'raw_seismic_file': 'segy'}
+_KIND_ROLE = {'ert': 'data_file', 'travel_time': 'seismic_file', 'segy': 'raw_seismic_file'}
+_KIND_NAME = {'ert': 'an ERT survey', 'travel_time': 'a seismic travel-time table',
+              'segy': 'a raw SEG-Y recording'}
+
+
+def _data_kind(path):
+    """What a file is when its name or its first lines say so, else ''.
+
+    ``'segy'`` by suffix, ``'ert'`` when the ERT loader would recognise its
+    format (:func:`~PyHydroGeophysX.data_processing.ert_formats.guess_ert_format`),
+    and ``'travel_time'`` for a unified data file whose ``#`` header names
+    ``s g t``. Nothing else is guessed, so a format not recognised here is
+    accepted for any role.
+    """
+    from PyHydroGeophysX.data_processing.ert_formats import guess_ert_format
+
+    path = Path(path)
+    if path.suffix.lower() in ('.sgy', '.segy'):
+        return 'segy'
+    try:
+        with open(path, 'rb') as stream:
+            raw = stream.read(300_000)
+    except OSError:
+        return ''
+    if b'\0' in raw:
+        return ''
+    if guess_ert_format(path):
+        return 'ert'
+    for line in raw.decode('utf-8', errors='replace').splitlines():
+        line = line.strip().lower()
+        if line.startswith('#') and {'s', 'g', 't'} <= set(line.lstrip('#').replace(',', ' ').split()):
+            return 'travel_time'
+    return ''
+
+
+def _role_problem(role, path):
+    """Why ``path`` cannot be the input of ``role``, or '' when it can.
+
+    A folder is refused for a role that takes a file, and a file whose content
+    is plainly another method's (an ERT survey given as seismic travel times) for
+    a role of the studio's two data kinds.
+    """
+    path = Path(str(path))
+    if role in _FILE_ROLES and path.is_dir():
+        return f'{path.name} is a folder, and the role {role} takes a file.'
+    if role in _ROLE_KIND and path.is_file():
+        kind = _data_kind(path)
+        if kind and kind != _ROLE_KIND[role]:
+            return (f'{path.name} looks like {_KIND_NAME[kind]}, not {_KIND_NAME[_ROLE_KIND[role]]} '
+                    f'(the role {role}). Add it as {_KIND_ROLE[kind]} instead.')
+    return ''
+
+
 class _StatusLine(QLabel):
     """The status line under the tabs: shows the gist of its text, all of it on hover.
 
@@ -888,6 +950,10 @@ class OneClickModule(BaseModule):
         A role the assistant takes in order (time-lapse surveys) collects them;
         any other takes one, replacing what it had.
         """
+        for path in paths:
+            problem = _role_problem(role, path)
+            if problem:
+                return problem
         if role in self._assistant.ordered_roles:
             paths = list(dict.fromkeys(list(self._inputs.get(role, [])) + list(paths)))
             if role == 'time_lapse_files':

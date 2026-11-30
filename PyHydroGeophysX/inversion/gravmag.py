@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -34,6 +35,30 @@ def backend_status() -> Dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - optional numerical backend
         return {"available": False, "error": str(exc)}
     return {"available": True, "error": ""}
+
+
+@functools.lru_cache(maxsize=1)
+def simpeg_gz_down_sign() -> float:
+    """``+1`` when SimPEG's gravity ``gz`` is positive downward, ``-1`` when upward.
+
+    A gravity anomaly is positive downward - a dense body below gives a
+    positive one - while SimPEG 0.25 gives ``gz`` along its z axis, which
+    points up, so the same body comes out negative. Inverting a survey's data
+    against it recovered a light body for a dense one. Multiplying the data
+    by this sign going in, and SimPEG's predictions coming out, keeps every
+    gravity value here positive downward; it is worked out once, from a unit
+    cube below a station, so it holds on either side of a change in SimPEG.
+    """
+    from discretize import TensorMesh
+    from simpeg import maps
+    from simpeg.potential_fields import gravity
+
+    mesh = TensorMesh([np.ones(2), np.ones(2), np.ones(2)], origin=[-1.0, -1.0, -3.0])
+    rx = gravity.receivers.Point(np.array([[0.0, 0.0, 0.0]]), components="gz")
+    sim = gravity.simulation.Simulation3DIntegral(
+        mesh=mesh, survey=gravity.survey.Survey(gravity.sources.SourceField(receiver_list=[rx])),
+        rhoMap=maps.IdentityMap(nP=mesh.n_cells), engine="geoana")
+    return 1.0 if float(sim.dpred(np.ones(mesh.n_cells))[0]) > 0 else -1.0
 
 
 def station_footprint(x, y) -> Tuple[float, float, float, float]:
@@ -206,8 +231,10 @@ def invert_gravmag(x, y, value, kind: str, *, z: Optional[np.ndarray] = None,
     if noise_floor is None:
         noise_floor = _DEFAULT_NOISE_FLOOR["gravity" if is_grav else "magnetics"]
     std = max(0.0, float(relative_error)) * np.abs(value) + max(0.0, float(noise_floor))
+    # SimPEG's gz may point up; the data are positive down (simpeg_gz_down_sign).
+    sign = simpeg_gz_down_sign() if is_grav else 1.0
     dmis = data_misfit.L2DataMisfit(
-        data=data.Data(survey, dobs=value, standard_deviation=std), simulation=sim)
+        data=data.Data(survey, dobs=sign * value, standard_deviation=std), simulation=sim)
     reg = regularization.WeightedLeastSquares(mesh, active_cells=actv)
     opt = optimization.ProjectedGNCG(maxIter=int(max_iterations), lower=lower, upper=upper,
                                      maxIterCG=20, tolCG=1e-3)
@@ -253,7 +280,7 @@ def invert_gravmag(x, y, value, kind: str, *, z: Optional[np.ndarray] = None,
             kind, mesh, mrec, nx, ny, nz, ox, oy, oz, csx, csy, csz,
             m_label, m_cmap, chi2, value.size, n_input, relative_error,
             noise_floor, convergence, beta_report, out_dir,
-            fit=_station_fit(sim, mrec, x, y, value, std),
+            fit=_station_fit(sim, mrec, x, y, value, std, sign=sign),
             survey={"n_loaded": n_loaded, "n_missing": n_missing, "warnings": warnings})
 
     invprob = inverse_problem.BaseInvProblem(dmis, reg, opt)
@@ -277,19 +304,20 @@ def invert_gravmag(x, y, value, kind: str, *, z: Optional[np.ndarray] = None,
         kind, mesh, mrec, nx, ny, nz, ox, oy, oz, csx, csy, csz,
         m_label, m_cmap, chi2, value.size, n_input, relative_error,
         noise_floor, convergence, beta_report, out_dir,
-        fit=_station_fit(sim, mrec, x, y, value, std),
+        fit=_station_fit(sim, mrec, x, y, value, std, sign=sign),
         survey={"n_loaded": n_loaded, "n_missing": n_missing, "warnings": warnings})
 
 
-def _station_fit(sim, model, x, y, value, std) -> Dict[str, Any]:
+def _station_fit(sim, model, x, y, value, std, *, sign: float = 1.0) -> Dict[str, Any]:
     """The inverted stations, their data and the model's prediction there.
 
     What the model was asked to explain, beside what it gives back, for an
     evaluation of the fit: the residual anomaly after the regional trend, at
     the stations the inversion used. Empty when the prediction fails.
+    ``sign`` turns SimPEG's gravity into the data's positive-down sense.
     """
     try:
-        predicted = np.asarray(sim.dpred(model), dtype=float).ravel()
+        predicted = sign * np.asarray(sim.dpred(model), dtype=float).ravel()
     except Exception:  # noqa: BLE001 - the fit is a diagnostic, not the result
         return {}
     return {"x": np.asarray(x, float), "y": np.asarray(y, float),

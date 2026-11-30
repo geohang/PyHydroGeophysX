@@ -280,10 +280,10 @@ from public releases include:
   Subsurface Flow Modelling Results for Chicken Bone Meadow, Mt. Snodgrass,
   Crested Butte, CO*, ESS-DIVE, https://doi.org/10.15485/2283406, under
   CC BY 4.0.
-* `examples/data/ERT/DAS/`: five DAS-1 acquisitions (5 to 9 November 2017) from
-  the time-lapse ERT monitoring of the No-Name hillslope, Snowy Range,
-  Wyoming, by Andrew Parsekian's group at the University of Wyoming. The group
-  publishes this monitoring series as Parsekian, A. (2020),
+* `examples/data/ERT/DAS/`: eleven DAS-1 acquisitions (5 November 2017 to
+  25 August 2018) from the time-lapse ERT monitoring of the No-Name hillslope,
+  Snowy Range, Wyoming, by Andrew Parsekian's group at the University of
+  Wyoming. The group publishes this monitoring series as Parsekian, A. (2020),
   *NoName_Snowy_Range_MBNF_Hydrogeophysics*, HydroShare,
   http://www.hydroshare.org/resource/3357f6ea99ca48a4b418a0be14fb653b, under
   CC BY 4.0.

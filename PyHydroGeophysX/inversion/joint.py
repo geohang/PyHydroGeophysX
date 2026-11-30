@@ -21,6 +21,7 @@ from PyHydroGeophysX.inversion.joint_api import (
     pair_joint_soundings,
     split_joint_soundings,
     validate_profile_interface,
+    validate_profile_overlap,
 )
 
 
@@ -34,15 +35,17 @@ def _data_for(request: JointInversionRequest, method: str) -> Any:
     raise ValueError(f"Joint inversion requires observed {method} data.")
 
 
-def _sensor_extent(data: Any) -> Optional[Tuple[float, float]]:
+def _sensor_xz(data: Any) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Profile distance and elevation of a container's sensors, or None if it has none."""
     try:
         positions = data.sensorPositions()
     except Exception:
         return None
     xs = np.asarray([float(position.x()) for position in positions], dtype=float)
-    if xs.size == 0 or not np.all(np.isfinite(xs)):
+    zs = np.asarray([float(position.y()) for position in positions], dtype=float)
+    if xs.size == 0 or not (np.all(np.isfinite(xs)) and np.all(np.isfinite(zs))):
         return None
-    return float(xs.min()), float(xs.max())
+    return xs, zs
 
 
 def _offset_container(data: Any, x_offset: float, z_offset: float) -> Any:
@@ -55,7 +58,30 @@ def _offset_container(data: Any, x_offset: float, z_offset: float) -> Any:
     return copied
 
 
+#: A method's fit is reported as poor when its χ² is this many times its
+#: target of 1 (the band the EM page uses): a run that finishes is not a fit.
+_CHI2_FAR_ABOVE = 10.0
+
+
+def _note_poor_fits(result: JointInversionResult) -> None:
+    """Warn for each method whose χ² is far above 1.
+
+    >>> r = JointInversionResult(methods=("ERT", "SRT"), strategy="s", chi2={"ERT": 1.1, "SRT": 55.3})
+    >>> _note_poor_fits(r); [w[:27] for w in r.warnings]
+    ['SRT fit is poor: χ² is 55.3']
+    """
+    for method, value in result.chi2.items():
+        value = float(value)
+        if not np.isfinite(value) or value > _CHI2_FAR_ABOVE:
+            result.warnings.append(
+                f"{method} fit is poor: χ² is {value:.3g} against a target of 1, so the "
+                f"{method} model does not explain its data to within their errors. Check "
+                "the data errors and allow more iterations before interpreting it."
+            )
+
+
 def _write_result_files(request: JointInversionRequest, result: JointInversionResult) -> None:
+    _note_poor_fits(result)
     out = Path(request.output_dir)
     out.mkdir(parents=True, exist_ok=True)
     request_payload = {
@@ -138,10 +164,19 @@ def _ert_srt_baseline(inv: Any, joint: Any, parameters: Mapping[str, Any]) -> Tu
     warnings: List[str] = []
     max_iterations = int(parameters.get("baseline_max_iterations", parameters.get("max_iterations", 20)))
     try:
+        import pygimli as pg
         from pygimli.physics import ert
-        manager = ert.ERTManager(inv.ert_data)
+        data = inv.ert_data
+        if not (data.haveData("err") and np.all(np.asarray(data["err"], dtype=float) > 0)):
+            # The joint run weights ERT by its relative error, which the data
+            # need not carry; without it this baseline always failed ("All error
+            # values need to be larger then 0") and the panel showed SRT alone.
+            data = pg.DataContainerERT(data)
+            data["err"] = np.full(data.size(), float(getattr(inv, "parameters", {}).get(
+                "ert_relative_error", parameters.get("ert_relative_error", 0.03))))
+        manager = ert.ERTManager(data)
         model = manager.invert(
-            data=inv.ert_data,
+            data=data,
             mesh=joint.mesh,
             lam=float(parameters.get("lambda_ert", 10.0)),
             maxIter=max_iterations,
@@ -186,12 +221,9 @@ def _run_ert_srt(request: JointInversionRequest) -> JointInversionResult:
     inv = JointERTSRTInversion(ert_data=ert_data, srt_data=srt_data, **parameters)
     inv.ert_data = _offset_container(inv.ert_data, x_ert, z_ert)
     inv.srt_data = _offset_container(inv.srt_data, x_srt, z_srt)
-    ert_extent = _sensor_extent(inv.ert_data)
-    srt_extent = _sensor_extent(inv.srt_data)
-    if ert_extent and srt_extent and min(ert_extent[1], srt_extent[1]) <= max(ert_extent[0], srt_extent[0]):
-        raise ValueError(
-            "ERT and SRT sensor ranges do not overlap. Check profile coordinates or set explicit offsets."
-        )
+    ert_xz, srt_xz = _sensor_xz(inv.ert_data), _sensor_xz(inv.srt_data)
+    if ert_xz is not None and srt_xz is not None:
+        validate_profile_overlap(ert_xz, srt_xz)
 
     if request.strategy == "sequential_structure":
         from PyHydroGeophysX.agents.structure_constraint_agent import StructureConstraintAgent
@@ -247,6 +279,9 @@ def _run_ert_srt(request: JointInversionRequest) -> JointInversionResult:
             meta={
                 "interface_coords": sequential.get("interface_coords"),
                 "mesh": sequential.get("mesh"),
+                # The SRT velocities live on the mesh the travel times were
+                # inverted on, not on the constrained ERT mesh above.
+                "srt_mesh": seismic_results.get("mesh"),
                 "cell_markers": sequential.get("cell_markers"),
                 "statistics": sequential.get("statistics"),
                 "output_dir": str(request.output_dir),

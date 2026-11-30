@@ -27,7 +27,9 @@ class ZoomableImageView(QWidget):
         self._vb = self._glw.addViewBox()
         self._vb.setAspectLocked(True)
         self._vb.invertY(True)  # image row 0 at the top
-        self._img = pg.ImageItem(axisOrder="row-major")
+        # Averaged when shown smaller than the file: drawn pixel for pixel, a
+        # 180-dpi figure in a narrow panel lost its thin lines and labels.
+        self._img = pg.ImageItem(axisOrder="row-major", autoDownsample=True)
         self._vb.addItem(self._img)
 
     def set_image_file(self, path) -> bool:

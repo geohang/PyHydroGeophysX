@@ -526,6 +526,18 @@ class AirwaveStatics:
         return out
 
 
+def _lag_correlations(signal: np.ndarray, template: np.ndarray, template_norm: float) -> np.ndarray:
+    """Normalised correlation of ``template`` with each window of ``signal``,
+    one value per lag (window start); -inf where a window or the template has
+    no energy, so such a lag is never chosen."""
+    windows = np.lib.stride_tricks.sliding_window_view(signal, template.size)
+    denom = np.sqrt(np.einsum("ij,ij->i", windows, windows)) * template_norm
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cc = np.where(denom > 0, (windows @ template) / denom, -np.inf)
+    cc[np.isnan(cc)] = -np.inf
+    return cc
+
+
 def airwave_statics(traces: np.ndarray, dt: float, geometry: LineGeometry, *,
                     keep: Optional[np.ndarray] = None, velocity: float = 343.0,
                     fit_velocity: bool = True, band: Tuple[float, float] = (250.0, 1500.0),
@@ -652,24 +664,24 @@ def airwave_statics(traces: np.ndarray, dt: float, geometry: LineGeometry, *,
                 break
             pilot = np.mean(stack, axis=0)
             pilot_env = np.abs(hilbert(pilot))
+            env_norm, pilot_norm = float(np.linalg.norm(pilot_env)), float(np.linalg.norm(pilot))
+            width = pre + post
             new_rec, new_idx, new_t = [], [], []
             for i, p in centre.items():
                 if p - pre - lag_max - fine < 0 or p + post + lag_max + fine > n_samples:
                     continue
-                best, best_cc = 0, -np.inf
-                for lag in range(-lag_max, lag_max + 1):
-                    seg = envelope[i, p - pre + lag:p + post + lag]
-                    denom = float(np.linalg.norm(seg) * np.linalg.norm(pilot_env))
-                    cc = float(seg @ pilot_env) / denom if denom > 0 else -np.inf
-                    if cc > best_cc:
-                        best, best_cc = lag, cc
-                coarse, best_cc = best, -np.inf
-                for lag in range(coarse - fine, coarse + fine + 1):
-                    seg = filtered[i, p - pre + lag:p + post + lag]
-                    denom = float(np.linalg.norm(seg) * np.linalg.norm(pilot))
-                    cc = float(seg @ pilot) / denom if denom > 0 else -np.inf
-                    if cc > best_cc:
-                        best, best_cc = lag, cc
+                # Every lag at once; the first maximum is the lag a loop over
+                # the lags keeping only a strictly larger correlation chose.
+                start = p - pre - lag_max
+                cc = _lag_correlations(envelope[i, start:start + width + 2 * lag_max],
+                                       pilot_env, env_norm)
+                coarse = int(np.argmax(cc)) - lag_max if np.isfinite(cc).any() else 0
+                start = p - pre + coarse - fine
+                cc = _lag_correlations(filtered[i, start:start + width + 2 * fine], pilot, pilot_norm)
+                best, best_cc = coarse, -np.inf
+                if np.isfinite(cc).any():
+                    k = int(np.argmax(cc))
+                    best, best_cc = coarse - fine + k, float(cc[k])
                 if best_cc < min_correlation:
                     continue
                 new_rec.append(int(geometry.field_record[i]))
@@ -1130,7 +1142,18 @@ class CMPStack:
 
     @property
     def max_fold(self) -> int:
+        """The most traces any bin holds, before the stretch mute takes samples out."""
         return int(self.traces_per_bin.max()) if self.traces_per_bin.size else 0
+
+    @property
+    def max_live_fold(self) -> int:
+        """The most live (unmuted) traces any one sample of any bin has."""
+        return int(self.fold.max()) if self.fold.size else 0
+
+    @property
+    def is_empty(self) -> bool:
+        """No sample has ``min_fold`` live traces, so the whole stack is zero (and drawn blank)."""
+        return self.max_live_fold < self.min_fold
 
 
 def _selection(geometry: LineGeometry, keep: Optional[np.ndarray],
@@ -2010,6 +2033,14 @@ def stack_line(prepared: PreparedLine, velocity: VelocityFunction, *,
     notes = [f"Surface-wave mute at {surface_wave_velocity:g} m/s + {surface_wave_pad * 1e3:g} ms; "
              f"trace balance on the live corridor ({zeroed} of the stacked traces had none "
              "and were zeroed)."]
+    if stack.is_empty:
+        # Typically a velocity so low that the NMO stretch mute takes out all but the nearest
+        # traces; the bins hold traces, but no sample keeps enough of them.
+        warnings.append(
+            f"The stack is empty: the stretch mute ({stretch * 100:g} %) leaves at most "
+            f"{stack.max_live_fold} live trace(s) at any time sample, fewer than the {min_fold} "
+            "a point needs. Raise the velocity, allow more stretch, lower the minimum number "
+            "of traces, or narrow the offset range.")
     if supergather is not None:
         passing = supergather.passing
         if not passing:

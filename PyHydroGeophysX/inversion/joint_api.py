@@ -283,6 +283,39 @@ def validate_profile_interface(
     return interface_x, interface_z
 
 
+def validate_profile_overlap(ert_xz: Any, srt_xz: Any) -> None:
+    """Require two survey lines to share ground: the same stretch of x, at one elevation.
+
+    ``ert_xz`` and ``srt_xz`` are ``(x, z)`` sensor coordinates after any
+    offsets. Overlap in x alone let an elevation offset of a million metres
+    through; here the two surfaces are also compared along the overlap, and may
+    differ by no more than a quarter of it (at least 5 m).
+    """
+    surfaces = []
+    for name, (x, z) in (("ERT", ert_xz), ("SRT", srt_xz)):
+        x = np.asarray(x, dtype=float).ravel()
+        z = np.asarray(z, dtype=float).ravel()
+        if x.size < 2 or x.size != z.size or not (np.all(np.isfinite(x)) and np.all(np.isfinite(z))):
+            raise ValueError(f"{name} sensor positions must be finite (x, z) pairs, at least two.")
+        order = np.argsort(x, kind="stable")
+        sorted_x, first = np.unique(x[order], return_index=True)
+        surfaces.append((sorted_x, z[order][first]))
+    low = max(surfaces[0][0][0], surfaces[1][0][0])
+    high = min(surfaces[0][0][-1], surfaces[1][0][-1])
+    if high <= low:
+        raise ValueError("ERT and SRT profile ranges do not overlap. "
+                         "Check profile coordinates or set explicit offsets.")
+    along = np.linspace(low, high, 25)
+    ert_z, srt_z = (np.interp(along, sorted_x, sorted_z) for sorted_x, sorted_z in surfaces)
+    gap = float(np.median(ert_z - srt_z))
+    if abs(gap) > max(5.0, 0.25 * (high - low)):
+        raise ValueError(
+            f"The ERT and SRT surfaces are {abs(gap):.4g} m apart in elevation over the "
+            f"{high - low:.4g} m they share (ERT near z = {float(np.median(ert_z)):.4g} m, "
+            f"SRT near z = {float(np.median(srt_z)):.4g} m). Both must be on the same ground: "
+            "set the z offsets so the two surveys use one elevation datum.")
+
+
 def _json_ready(value: Any) -> Any:
     if is_dataclass(value):
         return _json_ready(asdict(value))
@@ -306,4 +339,5 @@ __all__ = [
     "JointPairCapability", "METHODS",
     "get_joint_capabilities", "get_joint_capability", "normalize_joint_pair",
     "pair_joint_soundings", "split_joint_soundings", "validate_profile_interface",
+    "validate_profile_overlap",
 ]

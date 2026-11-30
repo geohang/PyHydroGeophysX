@@ -52,6 +52,7 @@ from PyHydroGeophysX.qt_apps.qt_utils import (
     make_spinbox,
     merged_row,
     select_directory,
+    set_in_range,
     set_rows_enabled,
     set_rows_visible,
 )
@@ -81,6 +82,7 @@ try:
         first_breaks_to_traveltime,
         normalize_traces,
         pick_and_correct,
+        pull_back_late_picks,
         read_geometrics_dat,
         read_segy,
         screen_picks,
@@ -145,9 +147,11 @@ def _pick_shot(shot: Dict[str, Any], settings: Dict[str, Any]):
     """One record's automatic picks on the page's geometry: ``(picks, repicked)``.
 
     The seismic workflow's picker (``pick_and_correct``): threshold picks on
-    the traces with AGC when AGC is on, placed at the geophone positions and
-    shot x the page set (``shot["receivers"]`` holds each column's), and those
-    off their shot's first-arrival curve picked again along it.
+    the traces with AGC when AGC is on, those that landed on a later phase
+    moved back to where their wave first rose, placed at the geophone
+    positions and shot x the page set (``shot["receivers"]`` holds each
+    column's), and those off their shot's first-arrival curve picked again
+    along it.
     ``trace_index`` is the trace's column in the record. Plain values only, so
     it can run off the window's thread.
     """
@@ -230,6 +234,8 @@ class SeismicProcessingModule(BaseModule):
         self._pick_worker: Optional[TaskWorker] = None
         self._pick_busy: Optional[BusyStateController] = None
         self._pick_all_done: Optional[Dict[str, Any]] = None
+        # Records the last "All shots" left out for their reciprocals: not shots still to pick.
+        self._left_out_records: set = set()
         self._srt_worker: Optional[ProcessWorkflowWorker] = None
         self._srt_busy: Optional[BusyStateController] = None
         self._srt_spec: Optional[WorkflowSpec] = None
@@ -1009,6 +1015,12 @@ class SeismicProcessingModule(BaseModule):
         if _SEISMIC_OK and suffix in (".sg2", ".seg2"):
             arr, dt = self._read_seg2(p)
             return {"kind": "raw", "arr": arr, "dt": dt, "warning": ""}
+        if _SEISMIC_OK and suffix not in (".npy", ".npz", ".csv", ".txt", ".dat"):
+            # The matrix reader's own message lists only its four array types.
+            raise ValueError(
+                f"Unsupported file type '{p.suffix}'. This page reads SEG-Y (.sgy, .segy), "
+                "Geometrics (.dat), SEG-2 (.sg2, .seg2), and a matrix of samples by traces "
+                "(.npy, .npz, .csv, .txt).")
         return {"kind": "raw", "arr": io_utils.load_2d_array(p), "dt": None, "warning": ""}
 
     def _on_seismic_loaded(self, path: str, res: dict) -> None:
@@ -1050,6 +1062,7 @@ class SeismicProcessingModule(BaseModule):
         self._all_picks = {}
         self._all_src = {}
         self._shot_pos = {}
+        self._left_out_records = set()
         self._current_record = None
         if records:
             self._select_gather(records[0])
@@ -1112,6 +1125,7 @@ class SeismicProcessingModule(BaseModule):
         # stay behind, or every-shot exports and the inversion would mix them in.
         self._current_record = None
         self._all_picks, self._all_src, self._shot_pos = {}, {}, {}
+        self._left_out_records = set()
         self._header_shots = None
         self._station_shift, self._spread_note = {}, ""
         self._shot_group.setVisible(False)
@@ -1709,6 +1723,7 @@ class SeismicProcessingModule(BaseModule):
                      f"left out: its times differ from their reciprocals by a median of "
                      f"{shot['median_difference_ms']:g} ms over {shot['pairs']} pairs, a timing "
                      "error of its own. Pick it by hand to keep it.", "warn")
+        self._left_out_records = set(left_out)
         self._redraw_markers()
         self._update_pick_info()
         self._publish()
@@ -2534,7 +2549,15 @@ class SeismicProcessingModule(BaseModule):
                  f"the line, up to {stack.max_fold} traces per point."]
         sg = result.supergather
         unit = length_units.current()
-        if sg is None:
+        if stack.is_empty:
+            # The section is blank: say why, rather than a count that reads as a stack.
+            lines = [f"<b style='color:{theme.color('amber')}'>Nothing to draw.</b> "
+                     f"{result.traces_used} traces fall in {stack.cmp_x.size} points along the "
+                     f"line, but the stretch mute ({stack.stretch * 100:g} %) leaves at most "
+                     f"{stack.max_live_fold} of them at any time sample, fewer than the "
+                     f"{stack.min_fold} a point needs. Raise the velocity, allow more stretch, "
+                     "lower the minimum number of traces, or narrow the offsets."]
+        elif sg is None:
             lines.append("<b>Not checked.</b> Too few traces in the middle of the line to test "
                          "whether an event stays flat across offsets.")
         elif not sg.passing:
@@ -2572,6 +2595,8 @@ class SeismicProcessingModule(BaseModule):
     def _reflection_verdict(result: Any) -> str:
         """The section's title: what the flat-event check found, in a few words."""
         sg = result.supergather
+        if result.stack.is_empty:
+            return "Nothing stacked: the stretch mute leaves too few traces at every sample"
         if sg is None:
             return "Not checked: too few traces to test for flat events"
         if not sg.passing:
@@ -2823,9 +2848,10 @@ class SeismicProcessingModule(BaseModule):
                           "target_chi2, chi2_tolerance, max_lambda_trials.")},
                 {"name": "auto_pick", "args": {},
                  "desc": ("Auto-pick first arrivals on the current record with the seismic "
-                          "workflow's picker: threshold picks on the AGC traces, picks off the "
-                          "shot's first-arrival curve picked again along it, and what still "
-                          "breaks the curve left out.")},
+                          "workflow's picker: threshold picks on the AGC traces, picks that "
+                          "landed on a later phase moved back to where their wave first rose, "
+                          "picks off the shot's first-arrival curve picked again along it, and "
+                          "what still breaks the curve left out.")},
                 {"name": "auto_pick_all", "args": {},
                  "desc": ("Auto-pick every shot record at once with the same picker, leave out "
                           "shots whose times disagree with their reciprocals, and pick again "
@@ -3014,9 +3040,9 @@ class SeismicProcessingModule(BaseModule):
         applied: Dict[str, Any] = {}
         try:
             if "spacing" in args:
-                self._spacing.setValue(float(args["spacing"])); applied["spacing"] = args["spacing"]
+                set_in_range(self._spacing, args["spacing"]); applied["spacing"] = args["spacing"]
             if "geophone_start" in args:
-                self._geo_start.setValue(float(args["geophone_start"])); applied["geophone_start"] = args["geophone_start"]
+                set_in_range(self._geo_start, args["geophone_start"]); applied["geophone_start"] = args["geophone_start"]
             if args.get("shot_spacing") is not None:
                 self._shot_spacing = float(args["shot_spacing"]); applied["shot_spacing"] = args["shot_spacing"]
             if "first_shot_x" in args:
@@ -3027,7 +3053,7 @@ class SeismicProcessingModule(BaseModule):
                 self._shot_x.setValue(self._default_shot_x(self._current_record))
                 applied["shot_x"] = self._shot_x.value()
             if "shot_x" in args:  # explicit per-record override wins
-                self._shot_x.setValue(float(args["shot_x"])); applied["shot_x"] = args["shot_x"]
+                set_in_range(self._shot_x, args["shot_x"]); applied["shot_x"] = args["shot_x"]
             # The picks follow now, not after the pause a typed value waits for:
             # the assistant's next call may run the inversion.
             self._geometry_debounced.flush()
@@ -3066,29 +3092,29 @@ class SeismicProcessingModule(BaseModule):
         if not isinstance(params, dict):
             return {"status": "failed", "error": "Provide 'params' as a JSON object."}
         handlers = {
-            "pick_threshold": lambda v: self._threshold.setValue(float(v)),
-            "pick_max_time_ms": lambda v: self._pick_window.setValue(float(v)),
+            "pick_threshold": lambda v: set_in_range(self._threshold, v),
+            "pick_max_time_ms": lambda v: set_in_range(self._pick_window, v),
             "screen_picks": lambda v: self._screen_picks.setChecked(bool(v)),
             "display": lambda v: self._viewer.set_display_style(str(v)),
-            "gain": lambda v: self._gain.setValue(int(v)),
-            "clip_percentile": lambda v: self._clip.setValue(float(v)),
-            "agc_window_ms": lambda v: self._agc_window.setValue(float(v)),
+            "gain": lambda v: set_in_range(self._gain, v, int),
+            "clip_percentile": lambda v: set_in_range(self._clip, v),
+            "agc_window_ms": lambda v: set_in_range(self._agc_window, v),
             "flip_polarity": lambda v: self._polarity.setChecked(bool(v)),
             "normalize": lambda v: self._normalize.setChecked(bool(v)),
             "agc": lambda v: self._agc.setChecked(bool(v)),
             "engine": lambda v: self._set_srt_engine(str(v)),
-            "lam": lambda v: self._srt_lam.setValue(float(v)),
-            "max_iterations": lambda v: self._srt_iter.setValue(int(v)),
-            "max_total_iterations": lambda v: self._srt_iter_ceiling.setValue(int(v)),
-            "plateau_tolerance": lambda v: self._srt_plateau.setValue(float(v) * 100.0),
-            "mesh_quality": lambda v: self._srt_quality.setValue(float(v)),
-            "para_depth": lambda v: self._srt_para_depth.setValue(float(v)),
-            "para_max_cell_size": lambda v: self._srt_cell_size.setValue(float(v)),
-            "secondary_nodes": lambda v: self._srt_sec_nodes.setValue(int(v)),
+            "lam": lambda v: set_in_range(self._srt_lam, v),
+            "max_iterations": lambda v: set_in_range(self._srt_iter, v, int),
+            "max_total_iterations": lambda v: set_in_range(self._srt_iter_ceiling, v, int),
+            "plateau_tolerance": lambda v: set_in_range(self._srt_plateau, v, scale=100.0),
+            "mesh_quality": lambda v: set_in_range(self._srt_quality, v),
+            "para_depth": lambda v: set_in_range(self._srt_para_depth, v),
+            "para_max_cell_size": lambda v: set_in_range(self._srt_cell_size, v),
+            "secondary_nodes": lambda v: set_in_range(self._srt_sec_nodes, v, int),
             "auto_lambda": lambda v: self._srt_auto_lam.setChecked(bool(v)),
-            "target_chi2": lambda v: self._srt_target_chi2.setValue(float(v)),
-            "chi2_tolerance": lambda v: self._srt_chi2_tol.setValue(float(v)),
-            "max_lambda_trials": lambda v: self._srt_lam_trials.setValue(int(v)),
+            "target_chi2": lambda v: set_in_range(self._srt_target_chi2, v),
+            "chi2_tolerance": lambda v: set_in_range(self._srt_chi2_tol, v),
+            "max_lambda_trials": lambda v: set_in_range(self._srt_lam_trials, v, int),
         }
         applied: Dict[str, Any] = {}
         ignored: Dict[str, str] = {}
@@ -3155,15 +3181,23 @@ class SeismicProcessingModule(BaseModule):
             self._auto_pick()
             return self._agent_review_picks()
         self._save_current_picks()
-        picked = [r for r in all_records if self._all_picks.get(r)]
-        remaining = [r for r in all_records if r not in picked]
+        _, remaining, left_out = self._agent_pick_progress(all_records)
         if not remaining:
-            return {"status": "ok", "records_remaining": [],
-                    "message": "All shots are already picked — call run_srt to invert."}
+            note = (f" Shot(s) {', '.join(map(str, left_out))} were left out for their reciprocals "
+                    "and stay out unless picked by hand." if left_out else "")
+            return {"status": "ok", "records_remaining": [], "records_left_out": left_out,
+                    "message": "All shots are already picked — call run_srt to invert." + note}
         target = remaining[0]
         self._shot_combo.setCurrentIndex(all_records.index(target))
         self._auto_pick()
         return self._agent_review_picks()
+
+    def _agent_pick_progress(self, all_records: List[int]) -> Tuple[List[int], List[int], List[int]]:
+        """``(picked, still to pick, left out)``: a shot "All shots" left out is not still to pick."""
+        picked = [r for r in all_records if self._all_picks.get(r)]
+        left_out = [r for r in all_records if r not in picked and r in self._left_out_records]
+        remaining = [r for r in all_records if r not in picked and r not in left_out]
+        return picked, remaining, left_out
 
     def _agent_review_picks(self) -> Dict[str, Any]:
         """Human-in-the-loop checkpoint: hand control to the user to correct picks."""
@@ -3177,8 +3211,7 @@ class SeismicProcessingModule(BaseModule):
         auto = sum(1 for s in self._pick_src.values() if s in ("auto", "repick"))
         manual = sum(1 for s in self._pick_src.values() if s == "manual")
         all_records = self._agent_records()
-        picked = [r for r in all_records if self._all_picks.get(r)]
-        remaining = [r for r in all_records if r not in picked]
+        picked, remaining, left_out = self._agent_pick_progress(all_records)
         next_record = remaining[0] if remaining else None
         if remaining:
             tail = (f"This is shot {self._current_record}. {len(remaining)} more shot(s) still need "
@@ -3186,6 +3219,11 @@ class SeismicProcessingModule(BaseModule):
                     "I run the SRT inversion only once every shot is reviewed.")
         else:
             tail = "Every shot is picked — say 'continue' to run the SRT inversion."
+        if left_out:
+            # Left out on purpose by the reciprocal check, so not counted as still to pick.
+            tail += (f" Shot(s) {', '.join(map(str, left_out))} were left out for a timing error of "
+                     "their own (their times disagree with their reciprocals); they stay out "
+                     "unless you pick them by hand.")
         return {
             "status": "awaiting_user",
             "current_record": self._current_record,
@@ -3196,6 +3234,7 @@ class SeismicProcessingModule(BaseModule):
             "records_total": all_records,
             "records_picked": sorted(picked),
             "records_remaining": remaining,
+            "records_left_out": left_out,
             "next_record": next_record,
             "resume": {"action": "pick_next_shot" if remaining else "run_srt", "args": {}},
             "message": (
@@ -3205,6 +3244,31 @@ class SeismicProcessingModule(BaseModule):
         }
 
     def _suspect_pick_traces(self) -> List[int]:
+        """Traces to look at: picks off the move-out fit, and picks on a later phase."""
+        return sorted(set(self._off_curve_pick_traces()) | set(self._late_pick_traces()))
+
+    def _late_pick_traces(self) -> List[int]:
+        """Traces whose pick lies well after the wave first rose there.
+
+        The check the picker corrects by (``pull_back_late_picks``), run on what
+        is picked now, so a pick clicked or set by hand on a later, stronger
+        phase is flagged too. Close to the shot, such picks agree with each
+        other and with a straight move-out fit, so the fit alone never sees them.
+        """
+        if not (_SEISMIC_OK and self._picks and self._dt and self._raw is not None):
+            return []
+        try:
+            traces = list(self._picks)
+            picks = [self._picks[trace] for trace in traces]
+            gained = (apply_agc(self._raw, self._dt, self._agc_window.value() / 1000.0)
+                      if self._agc.isChecked() else self._raw)
+            moved = pull_back_late_picks(picks, self._raw, gained, self._dt)
+            return sorted(int(trace) for trace, before, after in zip(traces, picks, moved)
+                          if after.time_s != before.time_s)
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _off_curve_pick_traces(self) -> List[int]:
         """Flag picks deviating strongly from a robust linear move-out fit (offset vs time)."""
         try:
             shot_x = self._shot_x.value()
@@ -3331,8 +3395,10 @@ class SeismicProcessingModule(BaseModule):
                                      ("offsets_m", (self._refl_off_lo, self._refl_off_hi))):
                 if key in args:
                     a, b = (float(v) for v in args.pop(key))
-                    low.setValue(a)
-                    high.setValue(b)
+                    if a >= b:
+                        raise ValueError(f"{key} is [low, high], low below high.")
+                    set_in_range(low, a, name=key)
+                    set_in_range(high, b, name=key)
             if "velocity_source" in args:
                 source = str(args.pop("velocity_source")).strip().lower()
                 if source not in ("values", "refraction_model", "model"):
@@ -3343,7 +3409,7 @@ class SeismicProcessingModule(BaseModule):
                 value = args.pop("deeper_from_ms")
                 self._refl_layer.setChecked(value is not None)
                 if value is not None:
-                    self._refl_t2.setValue(float(value))
+                    set_in_range(self._refl_t2, value, name="deeper_from_ms")
             for key, box in (("velocity_m_s", self._refl_v1),
                              ("deeper_velocity_m_s", self._refl_v2),
                              ("trace_spacing_m", self._refl_bin),
@@ -3353,7 +3419,7 @@ class SeismicProcessingModule(BaseModule):
                              ("ground_roll_m_s", self._refl_ground_roll)):
                 if key in args:
                     value = args.pop(key)
-                    box.setValue(int(value) if box is self._refl_min_fold else float(value))
+                    set_in_range(box, value, int if box is self._refl_min_fold else float, name=key)
         except (TypeError, ValueError) as exc:
             return {"status": "failed", "error": str(exc)}
         out: Dict[str, Any] = {"status": "ok", "reflection_settings": self._reflection_settings()}
@@ -3419,12 +3485,20 @@ class SeismicProcessingModule(BaseModule):
             "position_range_m": [round(float(stack.cmp_x[0]), 2),
                                  round(float(stack.cmp_x[-1]), 2)],
             "max_traces_per_position": int(stack.max_fold),
+            "max_live_traces_per_sample": int(stack.max_live_fold),
             "velocity": result.velocity.describe(),
             "events": events,
             "linear_energy_dominates": bool(
                 result.peaks_linear and result.peaks_hyperbolic
                 and result.peaks_linear[0][2] > result.peaks_hyperbolic[0][2]),
         }
+        if stack.is_empty:
+            report["stacked"] = False
+            report["empty_stack"] = (
+                f"The stretch mute ({stack.stretch * 100:g} %) leaves at most {stack.max_live_fold} "
+                f"live trace(s) at any time sample, fewer than the {stack.min_fold} a point needs, "
+                "so the section is blank. Raise the velocity, raise stretch_percent, lower "
+                "min_traces or narrow offsets_m.")
         if getattr(self, "_refl_ray_limit", None) is not None:
             # Depths below this come from a velocity carried down, not measured.
             report["velocity_measured_to_m"] = round(float(self._refl_ray_limit), 2)

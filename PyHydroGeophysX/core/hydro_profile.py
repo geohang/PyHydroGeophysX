@@ -199,6 +199,7 @@ def sample_profile(
     *,
     clip_to_grid: bool = False,
     fallback_to_active: bool = False,
+    cell_size: Tuple[float, float] = (1.0, 1.0),
 ) -> Dict[str, Any]:
     """Sample the hydro arrays along the straight line between two grid points.
 
@@ -226,6 +227,10 @@ def sample_profile(
         try lines through the active domain instead: the horizontal and
         vertical lines through its median cell, then the two diagonals of its
         bounding box. The first that sees data is used.
+    cell_size : (float, float)
+        A cell's width along a row and along a column, in metres
+        (:func:`PyHydroGeophysX.model_output.hydro_bundle.read_cell_size`);
+        ``L_profile`` is in metres with them.
 
     Returns
     -------
@@ -271,8 +276,8 @@ def sample_profile(
             surface_data=top,
             origin_x=0.0,
             origin_y=0.0,
-            pixel_width=1.0,
-            pixel_height=-1.0,
+            pixel_width=float(cell_size[0]),
+            pixel_height=-float(cell_size[1]),
             num_points=int(num_points),
         )
         structure = interp.interpolate_layer_data([top] + [bot[i] for i in range(bot.shape[0])])
@@ -338,6 +343,7 @@ def build_profile_mesh(
     *,
     quality: float = 32,
     area: float = 1.0,
+    max_cells: int = 25_000,
 ) -> Dict[str, Any]:
     """The 2D mesh the ERT and SRT forward runs share, with the profile on it.
 
@@ -345,6 +351,12 @@ def build_profile_mesh(
     boundaries (markers 0, 3 and 2 from the top), extending 10 m below the
     deeper one; water content and porosity are interpolated onto the cells.
     The studio's forward run and the Streamlit hydro page both built this.
+
+    The regions' cells are at most 0.1, 1 and 2 times ``area`` (in m²), fine
+    for a regolith a few metres thick at the default 1. A deep model's zones
+    (a ParFlow run's top four 10 m layers) would take some 100,000 cells at
+    those sizes, and the ERT forward run on them over 10 GB, so a mesh of more
+    than ``max_cells`` is made again with every cell size raised in proportion.
 
     Parameters
     ----------
@@ -355,14 +367,19 @@ def build_profile_mesh(
     water_content_profile, porosity_profile : ndarray
         ``(n_layers, n_profile)``.
     quality, area : float
-        Passed to :class:`~PyHydroGeophysX.core.mesh_utils.MeshCreator`.
+        Passed to :class:`~PyHydroGeophysX.core.mesh_utils.MeshCreator`;
+        ``area`` also scales the three zones' cell sizes.
+    max_cells : int
+        A mesh with more cells is made again with larger ones, and ends up
+        near this count (the boundaries' sample spacing does not grow).
 
     Returns
     -------
     dict
         ``mesh``, ``mesh_markers``, ``water_content`` and ``porosity`` (per
         cell), ``layer_idx`` (the structure rows used as surface, middle and
-        bottom) and ``layer_markers``.
+        bottom), ``layer_markers`` and ``coarsened``, the factor the cell
+        sizes were raised by (1 when they were not).
     """
     from PyHydroGeophysX.core.interpolation import create_surface_lines
     from PyHydroGeophysX.core.mesh_utils import MeshCreator
@@ -371,12 +388,24 @@ def build_profile_mesh(
     surface, line1, line2 = create_surface_lines(
         L_profile=L_profile, structure=structure, top_idx=0, mid_idx=mid_idx, bot_idx=bot_idx
     )
-    mesh, _ = MeshCreator(quality=quality, area=area).create_from_layers(
-        surface=surface, layers=[line1, line2], bottom_depth=float(np.min(line2[:, 1]) - 10.0)
-    )
+
+    def make(scale: float):
+        # The zones' sizes follow ``area`` too (1 m² keeps them as they were);
+        # fixed, they made the setting almost inert.
+        return MeshCreator(quality=quality, area=area * scale).create_from_layers(
+            surface=surface, layers=[line1, line2],
+            bottom_depth=float(np.min(line2[:, 1]) - 10.0),
+            region_areas=tuple(scale * area * a for a in (0.1, 1.0, 2.0)))[0]
+
+    mesh = make(1.0)
+    # The cell count goes as one over the cell size, so one rebuild lands close.
+    coarsened = max(1.0, mesh.cellCount() / float(max_cells))
+    if coarsened > 1.0:
+        mesh = make(coarsened)
     mesh_markers = assign_three_layer_markers(mesh, line1, line2, 0, 3, 2)
     return {
         "mesh": mesh,
+        "coarsened": coarsened,
         "mesh_markers": mesh_markers,
         "water_content": interpolate_profile_to_mesh(water_content_profile, structure,
                                                      L_profile, mesh),

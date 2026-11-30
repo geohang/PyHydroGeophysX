@@ -5238,6 +5238,7 @@ def _build_hydro_profile(
     import numpy as np
 
     from PyHydroGeophysX.core.hydro_profile import sample_profile
+    from PyHydroGeophysX.model_output.hydro_bundle import read_cell_size
 
     water_content_4d = np.load(data_dir / "Watercontent.npy")
     porosity_3d = np.load(data_dir / "Porosity.npy")
@@ -5259,7 +5260,8 @@ def _build_hydro_profile(
     # End points clipped into the grid, and lines through the active domain
     # tried when the clicked one misses it (the studio's page does neither).
     profile = sample_profile(water_content_3d, porosity_3d, top, bot, point1, point2,
-                             num_points, clip_to_grid=True, fallback_to_active=True)
+                             num_points, clip_to_grid=True, fallback_to_active=True,
+                             cell_size=read_cell_size(data_dir))
     n_layers, n_profile = profile["water_content_profile"].shape
 
     return {

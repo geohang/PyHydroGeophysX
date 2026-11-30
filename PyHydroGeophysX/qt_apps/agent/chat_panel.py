@@ -366,6 +366,25 @@ def _handover_spec(agent) -> Dict[str, Any]:
     }
 
 
+def _markdown_fragment(text: str) -> str:
+    """An assistant reply, written in Markdown, as HTML for the transcript.
+
+    Tables, lists and emphasis are drawn as such instead of showing their
+    ``|`` and ``**``. HTML inside the reply stays text, as it did when replies
+    were escaped, and links keep their words but lose their target, so a reply
+    cannot add anything that opens or loads by itself.
+    """
+    doc = QTextDocument()
+    features = QTextDocument.MarkdownFeature
+    doc.setMarkdown(text, features(features.MarkdownDialectGitHub.value | features.MarkdownNoHTML.value))
+    body = re.search(r"<body[^>]*>(.*)</body>", doc.toHtml(), re.S)
+    if body is None:
+        return html.escape(text).replace("\n", "<br>")
+    # The link's own colour and underline go too: words that look like a link
+    # but do nothing would mislead.
+    return re.sub(r"<a\b[^>]*>(?:<span[^>]*>)?(.*?)(?:</span>)?</a>", r"\1", body.group(1), flags=re.S)
+
+
 class ChatInputEdit(QPlainTextEdit):
     """Multi-line input box that sends on Ctrl/Command+Enter."""
 
@@ -2299,8 +2318,8 @@ class AssistantChatPanel(QWidget):
         return (f"<code>{html.escape(name)}</code>"
                 + (f" {html.escape(detail)}" if detail else ""))
 
-    def _bubble(self, who: str, text: str, color: str) -> None:
-        safe = html.escape(text).replace("\n", "<br>")
+    def _bubble(self, who: str, text: str, color: str, markdown: bool = False) -> None:
+        safe = _markdown_fragment(text) if markdown else html.escape(text).replace("\n", "<br>")
         self._transcript.append(
             f"<div style='margin:6px 0;'>"
             f"<span style='color:{color}; font-weight:700;'>{who}</span><br>{safe}</div>"
@@ -2311,7 +2330,7 @@ class AssistantChatPanel(QWidget):
         self._bubble("You", text, _P["primary"])
 
     def _render_assistant(self, text: str) -> None:
-        self._bubble(self._name(), text, _P["accent"])
+        self._bubble(self._name(), text, _P["accent"], markdown=True)
 
     def _render_note(self, html_text: str) -> None:
         self._transcript.append(

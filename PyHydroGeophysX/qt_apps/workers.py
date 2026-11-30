@@ -170,6 +170,13 @@ _PLAIN_CAUSES = (
     (re.compile(r"^PermissionError\b"), None,
      "A file could not be opened or written - it may be open in another program, "
      "or the folder may be read-only"),
+    # Torch's OpenMP runtime and the one conda's MKL uses, both started in one
+    # process (``_internal.openmp``); the runtime ends it with exit code 3.
+    (re.compile(r"^OMP: Error #15\b"), None,
+     "Two OpenMP runtimes were started in the inversion process - Torch's, for "
+     "ADTLERT, and the one this environment's MKL uses. Set MKL_THREADING_LAYER=TBB "
+     "for this environment (SEQUENTIAL where its MKL has no TBB layer; never "
+     "KMP_DUPLICATE_LIB_OK), or choose the PyHydro engine"),
 )
 
 
@@ -299,7 +306,8 @@ class _Standby:
     Idle, it holds the libraries in memory, about 200 MB; ``PHGX_WARM_WORKER=0``
     turns it off. One that dies while waiting is replaced, and after three such
     deaths no more are started this session: every run then starts its own
-    process.
+    process. With :meth:`set_gpu` it loads ADTLERT's GPU libraries as well,
+    another 500 MB, which an ADTLERT run then does not spend 1.6 s on.
     """
 
     MODULE = "PyHydroGeophysX._internal.workflow_standby"
@@ -310,6 +318,29 @@ class _Standby:
         self._slots: list = []            # what the waiting process is connected to
         self._failures = 0
         self._quit_hooked = False
+        self._gpu = False                 # load the GPU libraries too
+        self._process_gpu = False         # whether the waiting process does
+
+    def set_gpu(self, on: bool) -> None:
+        """Have the waiting process and those after it load ADTLERT's GPU
+        libraries too; or, off, those after it no longer.
+
+        The waiting process is told on standard input and loads them while it
+        waits, so a run that takes it meanwhile waits only for the rest of what
+        it would otherwise have loaded itself.
+        """
+        on = bool(on)
+        if on == self._gpu:
+            return
+        self._gpu = on
+        process = self._process
+        if on and process is not None and not self._process_gpu:
+            line = (json.dumps({"warm": "gpu"}) + "\n").encode("utf-8")
+            if process.state() == QProcess.ProcessState.Running:
+                process.write(line)
+            else:                               # still starting
+                process.started.connect(lambda: process.write(line))
+            self._process_gpu = True
 
     @staticmethod
     def enabled() -> bool:
@@ -335,7 +366,8 @@ class _Standby:
         process.setWorkingDirectory(str(_package_root()))
         process.setProcessEnvironment(_workflow_environment())
         process.setProgram(str(_active_console_python()))
-        process.setArguments(["-m", self.MODULE])
+        process.setArguments(["-m", self.MODULE, *(["--gpu"] if self._gpu else [])])
+        self._process_gpu = self._gpu
         # Nothing it says while it waits is anyone's: the warm-up is quiet, and
         # a run's output begins once a run owns the process.
         self._slots = [
@@ -401,6 +433,12 @@ def prepare_workflow_process() -> None:
     run that takes the process starts the next one itself.
     """
     _STANDBY.prepare()
+
+
+def warm_gpu_workflow_process(on: bool = True) -> None:
+    """Have the waiting workflow process load ADTLERT's GPU libraries too, or no
+    longer (:meth:`_Standby.set_gpu`)."""
+    _STANDBY.set_gpu(on)
 
 
 def _kill_process_tree(pid: int) -> None:
@@ -711,8 +749,11 @@ class ProcessProbeWorker(QObject):
             unsigned = int(exit_code) & 0xFFFFFFFF
             detail = self._stderr.decode("utf-8", errors="replace").strip()
             suffix = f" {detail[-2000:]}" if detail else ""
+            said = re.search(r"^OMP: Error #\d+.*$", detail, re.MULTILINE)
+            meaning = _plain_cause(said.group(0)) if said else ""
             self._finish_with_error(
-                f"Probe process exited with code {int(exit_code)} "
+                (f"{meaning}. " if meaning else "")
+                + f"Probe process exited with code {int(exit_code)} "
                 f"(0x{unsigned:08X}).{suffix}"
             )
             return
@@ -967,7 +1008,8 @@ class ProcessWorkflowWorker(QObject):
             if not self._memory_hint and _MEMORY_LINE.search(rendered):
                 self._memory_hint = rendered.strip()[:300]
             if stream == "stderr" and re.match(
-                    r"^\w+(\.\w+)*(Error|Exception|Unavailable)(: |$)", rendered.strip()):
+                    r"^(\w+(\.\w+)*(Error|Exception|Unavailable)(: |$)|OMP: Error #\d+)",
+                    rendered.strip()):
                 self._last_exception = rendered.strip()
             if traceback_line:
                 continue

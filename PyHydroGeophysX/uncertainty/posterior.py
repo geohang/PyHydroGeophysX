@@ -49,9 +49,25 @@ def linearized_posterior(
     )
 
 
-#: Most cells :func:`regularized_posterior_std` forms the covariance for: the
-#: dense Hessian and its inverse take about 16 n^2 bytes (0.6 GB at 6000 cells).
-POSTERIOR_MAX_CELLS = 6000
+#: Most cells :func:`regularized_posterior_std` forms the covariance for. The
+#: posterior precision is built, factored and inverted in one dense n x n
+#: buffer, 8 n^2 bytes: 1.15 GB at 12,000 cells, 1.4 GB with the Jacobian's
+#: copies, what 6000 cells took when five such matrices were held at once.
+POSTERIOR_MAX_CELLS = 12000
+
+
+def _symmetrize_lower_in_place(matrix: np.ndarray, block: int = 512) -> np.ndarray:
+    """Average ``matrix`` with its transpose on and below the diagonal, in place.
+
+    The values there are :func:`symmetrize`'s, bit for bit, which is all a
+    Cholesky factorization that reads the lower triangle needs; no second
+    n x n array is made. Rows go ``block`` at a time.
+    """
+    size = matrix.shape[0]
+    for first in range(0, size, block):
+        last = min(first + block, size)
+        matrix[first:last, :last] = (matrix[first:last, :last] + matrix[:last, first:last].T) / 2.0
+    return matrix
 
 
 def regularized_posterior_std(
@@ -117,7 +133,7 @@ def regularized_posterior_std(
     ValueError: The posterior is improper: some cells are constrained neither by the data nor by the regularisation.
     """
     import scipy.sparse as sp
-    from scipy.linalg import cho_factor, cho_solve
+    from scipy.linalg.lapack import dpotrf, dtrtri
 
     J = np.asarray(J, dtype=float)
     weights = np.asarray(data_weights, dtype=float).ravel()
@@ -136,21 +152,39 @@ def regularized_posterior_std(
         return std
     Jf = J[:, keep]
     hessian = Jf.T @ (Jf * (weights ** 2)[:, None])
-    Wm = sp.csr_matrix(Wm)[:, keep] if sp.issparse(Wm) else np.asarray(Wm, dtype=float)[:, keep]
-    smooth = Wm.T @ Wm
-    smooth = smooth.toarray() if sp.issparse(smooth) else np.asarray(smooth)
-    smooth *= float(lam)
-    hessian += smooth
+    del Jf
+    if sp.issparse(Wm):
+        Wm = sp.csr_matrix(Wm)[:, keep]
+        smooth = (Wm.T @ Wm).tocsr()
+        smooth.sum_duplicates()
+        smooth = smooth.tocoo()
+        # Added where Wm^T Wm has entries, rather than as a dense copy.
+        hessian[smooth.row, smooth.col] += float(lam) * smooth.data
+    else:
+        Wm = np.asarray(Wm, dtype=float)[:, keep]
+        smooth = Wm.T @ Wm
+        smooth *= float(lam)
+        hessian += smooth
     del smooth
     if alpha:
         hessian[np.diag_indices(count)] += float(lam) * float(alpha)
-    try:
-        factor = cho_factor(symmetrize(hessian))
-    except np.linalg.LinAlgError as exc:
-        raise ValueError("The posterior is improper: some cells are constrained neither "
-                         "by the data nor by the regularisation.") from exc
-    covariance = cho_solve(factor, np.eye(count))
-    std[keep] = np.sqrt(np.clip(np.diag(covariance), 0.0, None))
+    if not np.isfinite(hessian).all():
+        raise ValueError("The posterior precision has infinite or NaN entries; check the "
+                         "Jacobian and the data weights.")
+    improper = ("The posterior is improper: some cells are constrained neither "
+                "by the data nor by the regularisation.")
+    # The lower triangle of the C-ordered matrix is the upper triangle of its
+    # transpose, a Fortran-ordered view of the same buffer: LAPACK factors
+    # (H = U^T U) and inverts U there. C = U^-1 U^-T, so each variance is the
+    # sum of squares of a row of U^-1 and C itself is never formed.
+    factor, info = dpotrf(_symmetrize_lower_in_place(hessian).T, lower=0, clean=1, overwrite_a=1)
+    if info != 0:
+        raise ValueError(improper)
+    inverse, info = dtrtri(factor, lower=0, overwrite_c=1)
+    if info != 0:
+        raise ValueError(improper)
+    variance = np.einsum("ij,ij->i", inverse, inverse)
+    std[keep] = np.sqrt(np.clip(variance, 0.0, None))
     return std
 
 
@@ -179,19 +213,34 @@ def propagate_petro_uncertainty(
 
     Uses Monte Carlo sampling by default. ``"cov"`` is always a 2-D
     (outputs, outputs) matrix, (1, 1) for one cell or a scalar output.
+
+    A diagonal covariance - one variance per cell, given as a vector or as a
+    diagonal matrix - draws each cell on its own, ``rho + sqrt(var) z``: no
+    n x n matrix is formed or factored (``multivariate_normal``'s SVD took
+    10 s and 1 GB at 4000 cells), and a zero variance gives the cell's value
+    exactly, where the SVD's round-off leaked other cells' draws into it.
     """
     rho = np.asarray(rho, dtype=float).ravel()
     rho_cov = np.asarray(rho_cov, dtype=float)
 
+    variance = None
     if rho_cov.ndim == 1:
         if rho_cov.size != rho.size or not np.all(np.isfinite(rho_cov) & (rho_cov >= 0)):
             raise ValueError("Diagonal resistivity covariance must have one nonnegative finite variance per cell.")
         # A zero variance is deterministic, and tiny variances are not noise
-        # floors. Match the same covariance supplied as a full diagonal matrix.
-        rho_cov = np.diag(rho_cov)
+        # floors; the same covariance as a full diagonal matrix draws alike.
+        variance = rho_cov
+    elif rho_cov.shape == (rho.size, rho.size):
+        diagonal = np.diagonal(rho_cov)
+        if (np.count_nonzero(rho_cov) == np.count_nonzero(diagonal)
+                and np.all(np.isfinite(diagonal) & (diagonal >= 0))):
+            variance = diagonal
 
     rng = np.random.default_rng(seed)
-    samples = rng.multivariate_normal(rho, rho_cov, size=int(n_samples))
+    if variance is not None:
+        samples = rho + np.sqrt(variance) * rng.standard_normal((int(n_samples), rho.size))
+    else:
+        samples = rng.multivariate_normal(rho, rho_cov, size=int(n_samples))
 
     transformed = np.array([np.asarray(petro_func(s), dtype=float).ravel() for s in samples])
 

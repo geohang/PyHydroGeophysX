@@ -423,6 +423,14 @@ For time-lapse monitoring, process each timestep separately:
 
    print(f"Processed {len(bert_files)} time-lapse surveys")
 
+Ground conductivity meters
+--------------------------
+
+Geonics EM31 surveys; see :ref:`em-ground-conductivity`.
+
+.. automodule:: PyHydroGeophysX.data_processing.emi
+   :members: read_geonics_g31, write_emi_csv
+
 Magnetotellurics
 ----------------
 

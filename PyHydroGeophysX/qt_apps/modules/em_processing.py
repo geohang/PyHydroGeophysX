@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMenu,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -50,15 +51,17 @@ from PyHydroGeophysX.qt_apps.modules.base import BaseModule, LogFn
 from PyHydroGeophysX.qt_apps.qt_utils import (
     BusyStateController,
     ReproduceBar,
+    ScientificDoubleSpinBox,
     make_double_spinbox,
     merged_row,
-    set_rows_enabled,
     select_directory,
+    set_in_range,
+    set_rows_enabled,
 )
 from PyHydroGeophysX.qt_apps.widgets import colormaps as cmaps
 from PyHydroGeophysX.qt_apps.widgets import length_units
 from PyHydroGeophysX.qt_apps.widgets.curve_viewer import CurveViewer
-from PyHydroGeophysX.qt_apps.widgets.em_overview_view import EMOverviewView
+from PyHydroGeophysX.qt_apps.widgets.em_overview_view import EMOverviewView, doi_basis, doi_rule_count
 from PyHydroGeophysX.qt_apps.widgets.em_gate_view import EMGateView
 from PyHydroGeophysX.qt_apps.widgets.em_survey_view import (
     EMMetadataView,
@@ -176,6 +179,7 @@ class EMProcessingModule(BaseModule):
         super().__init__(state, log, parent)
         self._data: Optional[Dict[str, np.ndarray]] = None
         self._source_path: Optional[Path] = None
+        self._load_error = ""            # why the last sounding did not load
         self._last_result: Optional[Dict[str, Any]] = None
         self._last_section: Optional[Dict[str, Any]] = None
         self._inv_worker: Optional[ProcessWorkflowWorker] = None
@@ -288,6 +292,7 @@ class EMProcessingModule(BaseModule):
         # the opening preset has to be written into the controls explicitly.
         self._apply_preset(str(self._preset.currentData()))
         self._on_method_changed()
+        self._remember_defaults()   # what an example starts from (_load_example)
         # View > Length Units: the sounding profile is a picture, and the
         # quality panel's DOI is text, so both are redrawn from the result.
         length_units.notifier().changed.connect(self._on_length_unit_changed)
@@ -437,10 +442,23 @@ class EMProcessingModule(BaseModule):
         load_btn.setProperty("primary", True)
         load_btn.setIcon(theme.icon("fa5s.folder-open", color="#ffffff"))
         load_btn.clicked.connect(self._load)
+        # The bundled demos, one entry each: the same ones the assistant loads.
+        example_btn = QPushButton("Use example")
+        example_btn.setIcon(theme.icon("fa5s.box-open"))
+        example_btn.setToolTip(
+            "Load a bundled example with its documented settings: an airborne "
+            "VTEM or SkyTEM line, a synthetic FDEM sounding, or a synthetic LM+HM line.")
+        example_menu = QMenu(example_btn)
+        for example_id, spec in em_data.example_catalog().items():
+            action = example_menu.addAction(str(spec["label"]))
+            action.setToolTip(str(spec["note"]))
+            action.triggered.connect(
+                lambda _checked=False, key=example_id: self._load_example(key))
+        example_btn.setMenu(example_menu)
         fmt_btn = QPushButton("Format help")
         fmt_btn.setIcon(theme.icon("fa5s.file-alt"))
         fmt_btn.clicked.connect(self._show_format_help)
-        row.addWidget(load_btn); row.addWidget(fmt_btn)
+        row.addWidget(load_btn); row.addWidget(example_btn); row.addWidget(fmt_btn)
         v.addLayout(row)
 
         self._tem_moment_row = QWidget()
@@ -521,7 +539,8 @@ class EMProcessingModule(BaseModule):
         self._min_hm_gates.setSpecialValueText("off")
         self._min_hm_gates.setToolTip(
             "Drops the deep (HM) moment from a station that survives gate "
-            "selection with fewer than this many gates. LM is never dropped.\n\n"
+            "selection with fewer than this many gates. The shallow moment has "
+            "its own floor, Min LM gates.\n\n"
             "A moment reduced to one or two gates still costs a forward call and "
             "still enters the misfit, and two points cannot separate the level of "
             "a decay from its slope, so what it adds is a degree of freedom the "
@@ -533,6 +552,18 @@ class EMProcessingModule(BaseModule):
             "at all.")
         self._min_hm_gates.valueChanged.connect(self._on_use_flags_changed)
         moment_form.addRow("Min HM gates", self._min_hm_gates)
+        self._min_lm_gates = QSpinBox()
+        self._min_lm_gates.setRange(0, 20)
+        self._min_lm_gates.setValue(0)
+        self._min_lm_gates.setSpecialValueText("off")
+        self._min_lm_gates.setToolTip(
+            "Drops the shallow (LM) moment from a station that survives gate "
+            "selection with fewer than this many gates. Off by default: the "
+            "shallow moment is what pins the near surface, and even a single "
+            "gate of it does that, where one or two HM gates pin nothing. A "
+            "station left with neither moment is dropped from the survey.")
+        self._min_lm_gates.valueChanged.connect(self._on_use_flags_changed)
+        moment_form.addRow("Min LM gates", self._min_lm_gates)
         self._tem_moment_row.setVisible(False)
         v.addWidget(self._tem_moment_row)
 
@@ -936,6 +967,18 @@ class EMProcessingModule(BaseModule):
             self._survey_view.set_summary(summary)
             self._signal_view.set_summary(summary)
             self._summary_key = key
+            # Both views draw a project's survey table; without one they would
+            # be empty axes, so they are offered only when there is something.
+            reason = ("" if summary is not None else
+                      "Shown for a TEM2Go project (project.db), which records each "
+                      "station's position, gates and noise.")
+            for view in (self._survey_view, self._signal_view):
+                index = self._tabs.indexOf(view)
+                self._tabs.setTabEnabled(index, summary is not None)
+                self._tabs.setTabToolTip(index, reason)
+            if summary is None and self._tabs.currentWidget() in (self._survey_view,
+                                                                  self._signal_view):
+                self._tabs.setCurrentWidget(self._sounding_stack)
         # A response modelled for the station before this one says nothing about
         # this one, so the overlay goes when the station changes.
         self._gate_view.set_model(None)
@@ -946,6 +989,71 @@ class EMProcessingModule(BaseModule):
         index = self._preset.findData(name)
         if index >= 0 and index != self._preset.currentIndex():
             self._preset.setCurrentIndex(index)
+
+    def _use_preset(self, name: str) -> None:
+        """Select a preset and write it into the controls, even if it is the one shown.
+
+        :meth:`_select_preset` leaves the controls alone when the preset is
+        already selected, which is right for a click and wrong after a restore.
+        """
+        index = self._preset.findData(name)
+        if index < 0:
+            return
+        self._preset.blockSignals(True)
+        self._preset.setCurrentIndex(index)
+        self._preset.blockSignals(False)
+        self._apply_preset(name)
+
+    #: Controls an example leaves where they are: they say which data and how the
+    #: page is shown, not how the data are fitted. The waveform follows the method.
+    _KEPT_BY_EXAMPLES = frozenset((
+        "_method", "_data_format", "_sounding", "_line_pick", "_view_mode", "_preset",
+        "_waveform"))
+
+    def _remember_defaults(self) -> None:
+        """Record every setting control as the page first shows it (see _restore_defaults)."""
+        self._defaults: Dict[str, Any] = {}
+        for name, widget in vars(self).items():
+            if name in self._KEPT_BY_EXAMPLES:
+                continue
+            if isinstance(widget, QCheckBox):
+                self._defaults[name] = widget.isChecked()
+            elif isinstance(widget, QComboBox):
+                self._defaults[name] = widget.currentIndex()
+            elif isinstance(widget, (QDoubleSpinBox, QSpinBox)):
+                self._defaults[name] = widget.value()
+
+    def _restore_defaults(self) -> None:
+        """Put every setting control back to what the page showed when it opened.
+
+        Quietly, so that restoring is one change rather than a dozen re-reads of
+        the file. The geometry and layering a loaded project had imposed go too.
+        The preset is applied after this (:meth:`_use_preset`), since it is the
+        preset's values that the opened page showed.
+        """
+        for name, value in self._defaults.items():
+            widget = getattr(self, name)
+            widget.blockSignals(True)
+            try:
+                if isinstance(widget, QCheckBox):
+                    widget.setChecked(bool(value))
+                elif isinstance(widget, QComboBox):
+                    widget.setCurrentIndex(int(value))
+                else:
+                    widget.setValue(value)
+            finally:
+                widget.blockSignals(False)
+        self._waveform.setCurrentIndex(0)
+        self._project_start_res = 100.0
+        self._project_layer_thicknesses = None
+        self._geom_positions = self._geom_heights = None
+        self._geom_x = self._geom_y = None
+        self._set_ttem_calibration_path("gex", None)
+        self._set_ttem_calibration_path("tfi", None)
+        self._sync_gate_rejection()
+        self._sync_robust()
+        self._sync_prior()
+        self._sync_lci_mode()
 
     def _on_preset_changed(self, _index: int) -> None:
         self._apply_preset(str(self._preset.currentData()))
@@ -965,7 +1073,11 @@ class EMProcessingModule(BaseModule):
             "χ² is measured against the combined uncertainty, so this value is what "
             "\"fitting the data\" is measured against. A larger value makes the same "
             "model fit better; a smaller one makes it fit worse.")
-        self._data_scale = self._dspin(1.0, 1e-4, 1e6, 0.1, 4)
+        # Normalised airborne dB/dt needs scales near 1e-6: a box of four decimals
+        # held them at its 1e-4 minimum, a decade off in resistivity.
+        self._data_scale = ScientificDoubleSpinBox()
+        self._data_scale.setRange(1e-12, 1e12)
+        self._data_scale.setValue(1.0)
         self._data_scale.setToolTip(
             "Multiplies the observed data before inversion, for data in normalized "
             "units such as moment-normalized airborne dB/dt that carry a system "
@@ -1745,14 +1857,16 @@ class EMProcessingModule(BaseModule):
             self._keep_negative.setEnabled(live)
 
     def _min_gates_per_moment(self) -> Optional[Dict[str, int]]:
-        """The per-moment gate floor, or ``None`` when the spin box is at "off"."""
+        """The per-moment gate floors, or ``None`` when both spin boxes are at "off"."""
         if not hasattr(self, "_min_hm_gates"):
             return None
-        floor = int(self._min_hm_gates.value())
-        # LM is left at 1 rather than mirrored: it is the shallow moment and a
-        # single gate still pins the near surface, where one or two HM gates pin
-        # nothing and still enter the fit.
-        return {"LM": 1, "HM": floor} if floor > 0 else None
+        # LM has its own floor, off by default and not mirrored from HM: it is
+        # the shallow moment and a single gate still pins the near surface,
+        # where one or two HM gates pin nothing and still enter the fit.
+        floors = {"LM": int(self._min_lm_gates.value()),
+                  "HM": int(self._min_hm_gates.value())}
+        floors = {name: count for name, count in floors.items() if count > 0}
+        return floors or None
 
     def _load_example(self, example_id: str) -> Dict[str, Any]:
         """Load a documented demo dataset and apply its compatible settings."""
@@ -1773,9 +1887,17 @@ class EMProcessingModule(BaseModule):
             if em_data.is_temcompany_source(str(path))
             else "Generic table"
         )
-        self._agent_set_params(dict(spec.get("params", {})))
+        # Every example starts from the page as it opens, plus its own settings:
+        # what an earlier example or run left in the boxes (a loop area, a
+        # separation, a calibrated scale) is not a setting of this one.
+        self._restore_defaults()
+        self._use_preset(str(spec.get("preset") or self._preset.itemData(0)))
+        outcome = self._agent_set_params(dict(spec.get("params", {})))
+        for key, reason in outcome["ignored"].items():
+            self.log(f"The example's {key} was not applied: {reason}.", "warn")
         self._example_id = example_id
         self._source_path = path
+        self._data = None   # a new file, as in Load data…
         self._sounding.blockSignals(True)
         self._sounding.setValue(1)
         self._sounding.blockSignals(False)
@@ -1907,6 +2029,7 @@ class EMProcessingModule(BaseModule):
         options = self._load_options(area_override)
         key = self._survey_key(options)
         survey = self._survey_soundings(key)
+        self._load_error = ""
         try:
             if survey is not None and 0 <= int(index) < len(survey):
                 self._data = dict(survey[int(index)])
@@ -1916,6 +2039,7 @@ class EMProcessingModule(BaseModule):
                     sounding=int(index), **options)
         except Exception as exc:  # noqa: BLE001
             self._data = None
+            self._load_error = str(exc)
             self.log(f"Could not load sounding: {exc}", "error")
             self._info.setText(f"Load failed: {exc}")
             return
@@ -1952,11 +2076,13 @@ class EMProcessingModule(BaseModule):
             self._geom_info.setText("Geometry: uniform spacing.")
             if is_temcompany:
                 self._apply_temcompany_metadata()
-            elif n_snd > 1:
-                self._project_layer_thicknesses = None
-                self._maybe_auto_geometry()
             else:
+                # A line picked on the survey before stayed picked, and every
+                # run then failed on a table that records no lines.
+                self._populate_line_pick()
                 self._project_layer_thicknesses = None
+                if n_snd > 1:
+                    self._maybe_auto_geometry()
         snd_txt = f" · sounding {self._data.get('sounding', 0) + 1}/{n_snd}" if n_snd > 1 else ""
         kind = "line of soundings" if n_snd > 1 else "single sounding"
         format_txt = str(self._data.get("source_format", self._method.currentText()))
@@ -2294,9 +2420,22 @@ class EMProcessingModule(BaseModule):
         self._tabs.setCurrentWidget(self._sounding_stack)
 
     # -- inversion (one button; single sounding -> profile, line -> section) --
+    def _settings_problem(self) -> str:
+        """Why the settings cannot be run, or ``""`` when they can."""
+        try:
+            em_inversion.validate_inversion_settings(
+                self._collect_inv(), method=self._method.currentText(), data=self._data)
+        except ValueError as exc:
+            return str(exc)
+        return ""
+
     def _run_inversion(self) -> None:
         if self._data is None:
             self.log("Load a sounding first.", "warn")
+            return
+        problem = self._settings_problem()
+        if problem:
+            self.log(f"Inversion not started: {problem}", "warn")
             return
         method = self._method.currentText()
         status = self._backend_status()
@@ -2584,7 +2723,11 @@ class EMProcessingModule(BaseModule):
                  if robust.get("enabled") else
                  "1D least-squares inversion (χ² is the mean weighted squared residual).")},
             convergence=result.get("convergence"), title=f"{result['method']} inversion")
-        self.log(f"{result['method']} inversion complete (chi2={result['chi2']:.3f}).", "success")
+        poor = self._fit_warning(result.get("chi2"))
+        self.log(f"{result['method']} inversion complete (chi2={result['chi2']:.3f}).",
+                 "warn" if poor else "success")
+        if poor:
+            self.log(poor, "warn")
         if hasattr(self.state, "register_geophysical_resource"):
             method = str(result["method"])
             self.state.register_geophysical_resource(
@@ -2658,9 +2801,73 @@ class EMProcessingModule(BaseModule):
         self.log(f"Section placed by the geometry file's map coordinates "
                  f"({n} stations).", "info")
 
+    #: A fit is reported as poor when its χ² is this many times above its target,
+    #: or this fraction of it. The band is wide on purpose: a ground survey
+    #: that settles near 3 is ordinary, and a χ² of 1e9 is not a fit at all.
+    _CHI2_FAR_ABOVE = 10.0
+    _CHI2_FAR_BELOW = 0.05
+
+    def _fit_warning(self, chi2: Any) -> str:
+        """A sentence when a finished run's χ² is far from its target, else ``""``.
+
+        A run that finishes is not a run that worked: with the wrong component,
+        data in other units or no error on the data, the solver still stops and
+        reports a χ² of 1e9. That is a warning, not a success.
+        """
+        try:
+            value = float(chi2)
+        except (TypeError, ValueError):
+            return ""
+        target = float(self._target_chi2.value())
+        if value != value:
+            return ""
+        if not np.isfinite(value) or value > self._CHI2_FAR_ABOVE * target:
+            hint = ("Check that Component says which field the file holds, that the "
+                    "values are in the units the forward models, and Data scale. "
+                    if self._method.currentText() == "FDEM" else
+                    "Check that the values are in the units the forward models, Data "
+                    "scale and the geometry. ")
+            return (f"The fit is poor: χ² is {value:.3g} against a target of {target:g}, "
+                    "so the model does not explain the data to within the assumed errors. "
+                    + hint + "The model should not be interpreted as it stands.")
+        if value < self._CHI2_FAR_BELOW * target:
+            return (f"χ² is {value:.3g} against a target of {target:g}: the data are fitted "
+                    "far inside their assumed errors, so Relative error is probably too large.")
+        return ""
+
+    @staticmethod
+    def _doi_warning(result: dict) -> str:
+        """A sentence when most soundings report the base of the model as their DOI.
+
+        Each sounding's depth of investigation is worked out from its own
+        sensitivity, but it cannot exceed the grid. Where the cumulated
+        sensitivity stays above the threshold to the bottom (strong airborne
+        data, or a threshold tuned for ground data), every sounding then reports
+        that one number, and it says nothing about how deep the data reach.
+        """
+        doi = np.asarray(result.get("doi", []), dtype=float).ravel()
+        edges = np.asarray(result.get("depth_edges", []), dtype=float).ravel()
+        known = np.isfinite(doi)
+        if not known.any() or edges.size < 2:
+            return ""
+        at_base = int(np.count_nonzero(known & (doi >= edges[-1] - 1e-6)))
+        if 2 * at_base < int(known.sum()):
+            return ""
+        return (f"The depth of investigation is the base of the model "
+                f"({to_display_length(edges[-1]):.0f} {length_units.current()}) at "
+                f"{at_base} of {int(known.sum())} soundings, so it does not say how deep "
+                "the data reach: the cumulated sensitivity stays above the threshold "
+                f"(S ≥ {float(result.get('doi_threshold', DOI_SENSITIVITY_THRESHOLD)):g}) "
+                "all the way down. Raise the DOI sensitivity to bring it inside the model.")
+
     def _on_line_ok(self, result: dict) -> None:
         self._clear_plan_maps()
         self._attach_line_xy(result)
+        # Kept with the run's own warnings, so its record carries it too.
+        poor = self._fit_warning(result.get("chi2_global", result.get("chi2")))
+        extra = [text for text in (poor, self._doi_warning(result)) if text]
+        if extra:
+            result["warnings"] = [*(result.get("warnings") or []), *extra]
         self._last_section = result
         self._last_result = None    # the export button now writes the section
         self._inv_export.setEnabled(True)
@@ -2697,7 +2904,8 @@ class EMProcessingModule(BaseModule):
         counted = (f"{n_total} soundings" if n_inverted >= n_total
                    else f"inverted {n_inverted} of {n_total} soundings")
         self.log(f"{result['method']} line inversion complete: {counted}, "
-                 f"resistivity {rng[0]:.3g}..{rng[1]:.3g} Ω·m{chi_txt}.", "success")
+                 f"resistivity {rng[0]:.3g}..{rng[1]:.3g} Ω·m{chi_txt}.",
+                 "warn" if poor else "success")
         # Which soundings failed and why, as warnings: the run's record keeps
         # them, and the section leaves those stations blank.
         for warning in result.get("warnings") or []:
@@ -2712,7 +2920,7 @@ class EMProcessingModule(BaseModule):
             if len(search.get("trials", [])) > 1 and abs(scale - 1.0) > 1e-9:
                 self.log(f"Smoothness scaled to {scale:.3g} to reach the χ² target "
                          f"(as set: χ²={float(search.get('fixed_chi2', float('nan'))):.2f}).",
-                         "warning")
+                         "warn")
 
         self._show_line_quality(result)
         saved = result.get("saved") or []
@@ -2786,9 +2994,10 @@ class EMProcessingModule(BaseModule):
                 extra["data"] += " (floor reached)"
         doi = np.asarray(result.get("doi", []), dtype=float)
         if doi.size and np.isfinite(doi).any():
+            basis = doi_basis(result.get("doi_threshold", DOI_SENSITIVITY_THRESHOLD),
+                              doi_rule_count(result), int(np.isfinite(doi).sum()))
             extra["DOI"] = (f"median {to_display_length(np.nanmedian(doi)):.0f} "
-                            f"{length_units.current()} "
-                            f"(S ≥ {float(result.get('doi_threshold', DOI_SENSITIVITY_THRESHOLD)):g})")
+                            f"{length_units.current()} ({basis})")
         self._quality_view.show_quality(
             {"chi2": float(quality_chi2) if quality_chi2 is not None else float("nan"),
              "chi2_label": (("Weighted median χ²" if robust.get("enabled") else "Median χ²")
@@ -3008,7 +3217,8 @@ class EMProcessingModule(BaseModule):
                           "If the source has several soundings, 'sounding' picks the preview; "
                           "the inversion still uses the survey.")},
                 {"name": "set_params", "args": {"params": {"<key>": "value"}},
-                 "desc": ("Set parameters. Geometry: source_radius, loop_area, tx_rx_sep, height, orientation "
+                 "desc": ("Set parameters. Geometry: source_radius (m; for TDEM it sets "
+                          "loop_area to pi r^2), loop_area (m^2), tx_rx_sep, height, orientation "
                           "(z/x/y), component (secondary/total), waveform. Inversion: n_layers, "
                           "min_thickness, max_thickness, starting_resistivity, smoothness, "
                           "rel_error, min_rel_error (floor on the recorded stack "
@@ -3228,7 +3438,9 @@ class EMProcessingModule(BaseModule):
         except Exception as exc:  # noqa: BLE001
             return {"status": "failed", "error": f"Could not load sounding: {exc}"}
         if self._data is None:
-            return {"status": "failed", "error": "Could not load sounding (wrong method/format?)."}
+            # The reader's reason, which the assistant can act on, when it gave one.
+            return {"status": "failed", "error": f"Could not load sounding: {self._load_error}"
+                    if self._load_error else "Could not load sounding (wrong method/format?)."}
         arr = self._data.get("frequencies", self._data.get("times"))
         n = int(arr.size) if arr is not None else 0
         return {"status": "ok", "channels": n, "method": self._method.currentText(),
@@ -3264,14 +3476,46 @@ class EMProcessingModule(BaseModule):
                 raise ValueError(f"must be one of {keys}")
             combo.setCurrentIndex(index)
 
+        def set_source_radius(value):
+            if self._method.currentText() != "TDEM":
+                set_in_range(self._src_radius, value)
+                return
+            # A TDEM loop is described by its area, and the forward reads that:
+            # the radius box is hidden for it, so a radius written there did nothing.
+            radius = float(value)
+            if not radius > 0.0:
+                raise ValueError("must be above 0")
+            try:
+                set_in_range(self._loop_area, float(np.pi * radius ** 2))
+            except ValueError:
+                raise ValueError(
+                    f"a loop of radius {radius:g} m has an area outside "
+                    f"{self._loop_area.minimum():g} to {self._loop_area.maximum():g} m²") from None
+
+        def set_min_gates(value):
+            """``{"LM": 1, "HM": 3}``: a floor per moment, and a moment left out is off."""
+            if value and not isinstance(value, dict):
+                raise ValueError('give a floor per moment, as {"LM": 1, "HM": 3}')
+            given = {str(name).upper(): count for name, count in dict(value or {}).items()}
+            unknown = sorted(set(given) - {"LM", "HM"})
+            if unknown:
+                raise ValueError(f"only LM and HM have a gate floor, not {', '.join(unknown)}")
+            counts = {name: int(given.get(name, 0)) for name in ("LM", "HM")}
+            for name, spin in (("LM", self._min_lm_gates), ("HM", self._min_hm_gates)):
+                if not spin.minimum() <= counts[name] <= spin.maximum():
+                    raise ValueError(f"the {name} floor must be between {spin.minimum()} "
+                                     f"and {spin.maximum()}")
+            self._min_lm_gates.setValue(counts["LM"])
+            self._min_hm_gates.setValue(counts["HM"])
+
         handlers = {
-            "source_radius": lambda v: self._src_radius.setValue(float(v)),
-            "loop_area": lambda v: self._loop_area.setValue(float(v)),
-            "tx_rx_sep": lambda v: self._tx_rx.setValue(float(v)),
-            "height": lambda v: (self._tx_height.setValue(float(v)),
-                                 self._rx_height.setValue(float(v))),
-            "tx_height": lambda v: self._tx_height.setValue(float(v)),
-            "rx_height": lambda v: self._rx_height.setValue(float(v)),
+            "source_radius": set_source_radius,
+            "loop_area": lambda v: set_in_range(self._loop_area, v),
+            "tx_rx_sep": lambda v: set_in_range(self._tx_rx, v),
+            "height": lambda v: (set_in_range(self._tx_height, v),
+                                 set_in_range(self._rx_height, v)),
+            "tx_height": lambda v: set_in_range(self._tx_height, v),
+            "rx_height": lambda v: set_in_range(self._rx_height, v),
             "per_station_geometry":
                 lambda v: self._per_station_geometry.setChecked(bool(v)),
             "orientation": lambda v: set_combo(self._orient, v),
@@ -3279,64 +3523,60 @@ class EMProcessingModule(BaseModule):
             "waveform": lambda v: set_combo(self._waveform, v),
             "tem_moment": lambda v: set_combo(self._tem_moment, str(v).upper()),
             "use_project_flags": lambda v: self._use_flags.setChecked(bool(v)),
-            "tail_max_relative_std": lambda v: self._tail_cut.setValue(
-                0.0 if v is None else float(v)),
+            "tail_max_relative_std": lambda v: set_in_range(self._tail_cut, 0.0 if v is None else v),
             "gate_rejection": lambda v: set_combo_data(self._gate_rejection, v),
             "reject_negative": lambda v: self._keep_negative.setChecked(not bool(v)),
-            "min_gates_per_moment": lambda v: self._min_hm_gates.setValue(
-                0 if not v else int(dict(v).get("HM", 0))),
-            "n_layers": lambda v: self._n_layers.setValue(int(v)),
-            "min_thickness": lambda v: self._min_thick.setValue(float(v)),
-            "max_thickness": lambda v: self._max_thick.setValue(float(v)),
-            "starting_resistivity": lambda v: self._start_res.setValue(float(v)),
-            "smoothness": lambda v: self._smooth.setValue(float(v)),
-            "model_damping": lambda v: self._model_damping.setValue(float(v)),
-            "lateral_smoothness": lambda v: self._lateral_smooth.setValue(float(v)),
+            "min_gates_per_moment": set_min_gates,
+            "n_layers": lambda v: set_in_range(self._n_layers, v, int),
+            "min_thickness": lambda v: set_in_range(self._min_thick, v),
+            "max_thickness": lambda v: set_in_range(self._max_thick, v),
+            "starting_resistivity": lambda v: set_in_range(self._start_res, v),
+            "smoothness": lambda v: set_in_range(self._smooth, v),
+            "model_damping": lambda v: set_in_range(self._model_damping, v),
+            "lateral_smoothness": lambda v: set_in_range(self._lateral_smooth, v),
             "lci_mode": lambda v: self._set_lci_mode(str(v)),
             "lci_solver": lambda v: self._set_lci_solver(str(v)),
-            "lci_max_nfev": lambda v: self._trf_nfev.setValue(int(v)),
-            "lci_ftol": lambda v: self._trf_ftol.setValue(float(v)),
-            "lci_passes": lambda v: self._lci_passes.setValue(int(v)),
+            "lci_max_nfev": lambda v: set_in_range(self._trf_nfev, v, int),
+            "lci_ftol": lambda v: set_in_range(self._trf_ftol, v),
+            "lci_passes": lambda v: set_in_range(self._lci_passes, v, int),
             "auto_lambda": lambda v: self._auto_lam.setChecked(bool(v)),
-            "target_chi2": lambda v: self._target_chi2.setValue(float(v)),
-            "chi2_tolerance": lambda v: self._chi2_tol.setValue(float(v)),
-            "max_lambda_trials": lambda v: self._lam_trials.setValue(int(v)),
+            "target_chi2": lambda v: set_in_range(self._target_chi2, v),
+            "chi2_tolerance": lambda v: set_in_range(self._chi2_tol, v),
+            "max_lambda_trials": lambda v: set_in_range(self._lam_trials, v, int),
             "parallel_workers": lambda v: self._parallel_workers_spin.setValue(
                 max(0, min(int(v), self._parallel_workers_spin.maximum()))),
             "auto_starting_model": lambda v: (self._start_res.setValue(0.0)
                                               if bool(v) else None),
             "robust_errors": lambda v: self._robust.setChecked(bool(v)),
-            "robust_threshold": lambda v: self._robust_sigma.setValue(float(v)),
-            "robust_passes": lambda v: self._robust_passes.setValue(int(v)),
-            "robust_max_error_factor": lambda v: self._robust_max_factor.setValue(float(v)),
-            "robust_min_unchanged_fraction": lambda v: self._robust_fixed_fraction.setValue(float(v)),
-            "robust_target_chi2": lambda v: self._robust_target.setValue(float(v)),
-            "robust_target_tolerance": lambda v: self._robust_target_tol.setValue(float(v)),
+            "robust_threshold": lambda v: set_in_range(self._robust_sigma, v),
+            "robust_passes": lambda v: set_in_range(self._robust_passes, v, int),
+            "robust_max_error_factor": lambda v: set_in_range(self._robust_max_factor, v),
+            "robust_min_unchanged_fraction": lambda v: set_in_range(self._robust_fixed_fraction, v),
+            "robust_target_chi2": lambda v: set_in_range(self._robust_target, v),
+            "robust_target_tolerance": lambda v: set_in_range(self._robust_target_tol, v),
             "shallow_prior_enabled": lambda v: self._prior_enabled.setChecked(bool(v)),
             "shallow_prior_mode": lambda v: self._set_prior_mode(str(v)),
-            "shallow_prior_signal_threshold": lambda v: self._prior_signal_limit.setValue(float(v)),
-            "shallow_prior_depth_m": lambda v: self._prior_depth.setValue(float(v)),
-            "shallow_prior_min_resistivity": lambda v: self._prior_rho.setValue(float(v)),
-            "shallow_prior_resistivity_factor": lambda v: self._prior_factor.setValue(float(v)),
-            "shallow_prior_weight": lambda v: self._prior_weight.setValue(float(v)),
-            "shallow_prior_window": lambda v: self._prior_window.setValue(int(v)),
-            "shallow_prior_snr_ratio": lambda v: self._prior_ratio.setValue(float(v)),
-            "rel_error": lambda v: self._rel_err.setValue(float(v)),
-            "min_rel_error": lambda v: self._err_floor.setValue(
-                0.0 if v is None else float(v)),
-            "max_rel_error": lambda v: self._err_ceiling.setValue(
-                0.0 if v is None else float(v)),
-            "rho_min": lambda v: self._rho_min.setValue(float(v)),
-            "rho_max": lambda v: self._rho_max.setValue(float(v)),
+            "shallow_prior_signal_threshold": lambda v: set_in_range(self._prior_signal_limit, v),
+            "shallow_prior_depth_m": lambda v: set_in_range(self._prior_depth, v),
+            "shallow_prior_min_resistivity": lambda v: set_in_range(self._prior_rho, v),
+            "shallow_prior_resistivity_factor": lambda v: set_in_range(self._prior_factor, v),
+            "shallow_prior_weight": lambda v: set_in_range(self._prior_weight, v),
+            "shallow_prior_window": lambda v: set_in_range(self._prior_window, v, int),
+            "shallow_prior_snr_ratio": lambda v: set_in_range(self._prior_ratio, v),
+            "rel_error": lambda v: set_in_range(self._rel_err, v),
+            "min_rel_error": lambda v: set_in_range(self._err_floor, 0.0 if v is None else v),
+            "max_rel_error": lambda v: set_in_range(self._err_ceiling, 0.0 if v is None else v),
+            "rho_min": lambda v: set_in_range(self._rho_min, v),
+            "rho_max": lambda v: set_in_range(self._rho_max, v),
             "scale_bounds": lambda v: (
-                self._lam_min.setValue(float(tuple(v)[0])),
-                self._lam_max.setValue(float(tuple(v)[1]))),
-            "data_scale": lambda v: self._data_scale.setValue(float(v)),
+                set_in_range(self._lam_min, tuple(v)[0]),
+                set_in_range(self._lam_max, tuple(v)[1])),
+            "data_scale": lambda v: set_in_range(self._data_scale, v),
             "auto_scale": lambda v: self._auto_scale.setChecked(bool(v)),
-            "ref_resistivity": lambda v: self._ref_res.setValue(float(v)),
-            "max_iterations": lambda v: self._max_iter.setValue(int(v)),
-            "spacing": lambda v: self._line_spacing.setValue(float(v)),
-            "max_soundings": lambda v: self._line_max.setValue(int(v)),
+            "ref_resistivity": lambda v: set_in_range(self._ref_res, v),
+            "max_iterations": lambda v: set_in_range(self._max_iter, v, int),
+            "spacing": lambda v: set_in_range(self._line_spacing, v),
+            "max_soundings": lambda v: set_in_range(self._line_max, v, int),
         }
         applied: Dict[str, Any] = {}
         ignored: Dict[str, str] = {}
@@ -3352,11 +3592,23 @@ class EMProcessingModule(BaseModule):
                 ignored[key] = str(exc)
         if "loop_area" in applied:
             self._on_ttem_loop_area_changed()
-        return {"status": "ok" if applied else "failed", "applied": applied, "ignored": ignored}
+        outcome: Dict[str, Any] = {"status": "ok" if applied else "failed",
+                                   "applied": applied, "ignored": ignored}
+        if applied.keys() & {"n_layers", "min_thickness", "max_thickness", "rel_error"}:
+            # Each key is in range on its own; it is the pair that can be
+            # impossible, and the inversion will refuse to start on it.
+            problem = self._settings_problem()
+            if problem:
+                outcome["warning"] = f"{problem} The inversion will not start until this is changed."
+        return outcome
 
     def _agent_run_inversion(self) -> Dict[str, Any]:
         if self._data is None:
             return {"status": "failed", "error": "Load a sounding first."}
+        problem = self._settings_problem()
+        if problem:
+            self.log(f"Inversion not started: {problem}", "warn")
+            return {"status": "failed", "error": problem}
         backend = self._backend_status()
         if backend.get("pending"):
             return {"status": "pending", "message": backend["error"], "backend": backend}
@@ -3380,7 +3632,7 @@ class EMProcessingModule(BaseModule):
         except Exception as exc:  # noqa: BLE001
             return {"status": "failed", "error": f"Auto-calibration failed: {exc}"}
         self._data_scale.setValue(float(k))
-        return {"status": "ok", "data_scale": float(k)}
+        return {"status": "ok", "data_scale": float(self._data_scale.value())}
 
     def _agent_load_geometry(self, path: Any) -> Dict[str, Any]:
         if not path:

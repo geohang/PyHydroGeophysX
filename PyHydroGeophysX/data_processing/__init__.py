@@ -183,6 +183,13 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
         "load_ttem_sounding",
     ),
     "load_sounding": ("PyHydroGeophysX.data_processing.em1d", "load_sounding"),
+    "read_geonics_g31": (
+        "PyHydroGeophysX.data_processing.emi",
+        "read_geonics_g31",
+    ),
+    "write_emi_csv": ("PyHydroGeophysX.data_processing.emi", "write_emi_csv"),
+    "read_kml": ("PyHydroGeophysX.data_processing.kml", "read_kml"),
+    "kml_profile": ("PyHydroGeophysX.data_processing.kml", "kml_profile"),
     "has_reference_models": (
         "PyHydroGeophysX.data_processing.temcompany_reference",
         "has_reference_models",

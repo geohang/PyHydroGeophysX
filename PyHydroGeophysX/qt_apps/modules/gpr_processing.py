@@ -49,6 +49,7 @@ from PyHydroGeophysX.qt_apps.qt_utils import (
     ContentWidthScrollArea,
     Debouncer,
     select_directory,
+    set_in_range,
     set_rows_enabled,
 )
 from PyHydroGeophysX.qt_apps.widgets import colormaps as cmaps
@@ -358,12 +359,15 @@ class GPRProcessingModule(BaseModule):
         self._velocity = number_box(0.1, 0.01, 0.3, 0.002, 4, " m/ns",
                                     "Radar velocity in the ground; depth = velocity x time / 2. "
                                     "Dry sand is about 0.15, wet sand 0.06, clay 0.07-0.09.")
+        self._velocity_from_header = False   # the velocity is the permittivity a file's header holds
         self._velocity.valueChanged.connect(self._on_velocity_changed)
         form.addRow("Velocity", self._velocity)
         self._permittivity = number_box(9.0, 1.0, 81.0, 0.5, 2, "",
                                         "The relative permittivity the velocity stands for.")
         self._permittivity.valueChanged.connect(self._on_permittivity_changed)
         form.addRow("Relative permittivity", self._permittivity)
+        self._velocity_note = hint("")
+        form.addRow(self._velocity_note)
         self._pick = QPushButton("Fit a hyperbola")
         self._pick.setCheckable(True)
         self._pick.setIcon(theme.icon("fa5s.crosshairs"))
@@ -410,7 +414,9 @@ class GPRProcessingModule(BaseModule):
         form.addRow("    Power", self._power)
         self._agc_window = number_box(25.0, 1.0, 2000.0, 5.0, 1, " ns",
                                       "Each sample is divided by the strength around it, "
-                                      "over this window.")
+                                      "over this window. Set from the antenna: three of its "
+                                      "periods, not under 25 ns (a window near one period "
+                                      "follows the noise).")
         form.addRow("    Window", self._agc_window)
         for widget in (self._power, self._agc_window):
             widget.setKeyboardTracking(False)
@@ -480,7 +486,36 @@ class GPRProcessingModule(BaseModule):
             self._status.setText("Processing…")
             self._debounce.trigger()
 
+    def _start_velocity(self, profile: gpr.GPRProfile) -> None:
+        """Start the velocity from the permittivity the file's header holds, and say where it came from.
+
+        A GSSI DZT carries the permittivity set on the instrument; opening the
+        line at 0.1 m/ns instead put its depth 27 % off (2.15 m against the
+        header's 2.94 m). A file without one leaves the velocity as it is -
+        unless that was the previous file's header value, which is then dropped.
+        """
+        eps = gpr.header_permittivity(profile)
+        if eps is None and not self._velocity_from_header:
+            return
+        header = eps is not None
+        velocity = float(gpr.velocity_from_permittivity(eps)) if header else 0.1
+        for box, value in ((self._velocity, velocity), (self._permittivity, eps if header else 9.0)):
+            box.blockSignals(True)
+            box.setValue(value)
+            box.blockSignals(False)
+        self._velocity_from_header = header
+        if not header:
+            self._velocity_note.setText("")
+            return
+        self._velocity_note.setText(f"From the file's header (permittivity {eps:g}), the value set on the "
+                                    "instrument; not measured on this ground.")
+        self.log(f"Velocity {velocity:.3g} m/ns, from the permittivity {eps:g} in the file's header "
+                 "(the value set on the instrument when recording, not a measurement of this ground). "
+                 "Check it on a diffraction hyperbola before relying on the depths.", "info")
+
     def _on_velocity_changed(self, value: float) -> None:
+        self._velocity_from_header = False         # a velocity set here is no longer the header's
+        self._velocity_note.setText("")
         eps = gpr.permittivity_from_velocity(value)
         if abs(eps - self._permittivity.value()) > 0.005:
             self._permittivity.blockSignals(True)
@@ -519,9 +554,11 @@ class GPRProcessingModule(BaseModule):
         self._on_settings_changed()
 
     def _set_band_defaults(self, frequency: float) -> None:
-        """Dewow over three periods, and a band from a quarter to 2.5 times the antenna's."""
+        """Dewow over three periods, a band from a quarter to 2.5 times the antenna's, and its gain window."""
         nyquist = 0.5 * self._raw.sampling_mhz if self._raw is not None else 1e9
+        agc = gpr.default_agc_window(self._raw) if self._raw is not None else 25.0
         for box, value in ((self._dewow_window, 3000.0 / frequency),
+                           (self._agc_window, agc),
                            (self._low, 0.25 * frequency),
                            (self._high, min(2.5 * frequency, 0.9 * nyquist))):
             box.blockSignals(True)
@@ -619,6 +656,22 @@ class GPRProcessingModule(BaseModule):
         if not np.isfinite(profile.frequency_mhz):
             self._raw = profile.with_data(profile.data, frequency_mhz=frequency)
         self._set_band_defaults(frequency)
+        self._start_velocity(profile)
+        if profile.history:
+            # A line saved after processing (a reader writes no history): the
+            # page's steps would run again on top of it - a second dewow, time
+            # zero and AGC on an AGC'd line - so they start off.
+            for box in (self._dewow, self._time_zero, self._bandpass, self._background,
+                        self._migrate):
+                box.blockSignals(True)
+                box.setChecked(False)
+                box.blockSignals(False)
+            self._gain.blockSignals(True)
+            self._gain.setCurrentIndex(self._gain.findData("none"))
+            self._gain.blockSignals(False)
+            self.log("This line was saved after processing (" + "; ".join(profile.history)
+                     + "). The page's processing steps are off so none is applied twice; "
+                     "tick one to add it on top.", "info")
         self._range.unlock()
         source = f"{profile.instrument}: {profile.source}" if profile.instrument else profile.source
         self._source.setText(Path(str(profile.source)).name or str(profile.source))
@@ -648,13 +701,28 @@ class GPRProcessingModule(BaseModule):
         if not path:
             return
         try:
-            table = np.genfromtxt(path, delimiter=None if path.endswith((".txt", ".dat"))
-                                  else ",", dtype=float)
+            table = np.atleast_2d(np.asarray(io_utils.load_2d_array(path), dtype=float))
+            if table.shape[1] < 2:
+                raise ValueError("it needs two columns, distance and elevation.")
             table = table[np.all(np.isfinite(table[:, :2]), axis=1)]
             if table.shape[0] < 2:
                 raise ValueError("it needs two columns, distance and elevation, and two rows.")
             order = np.argsort(table[:, 0])
-            self._file_elevation = np.column_stack([table[order, 0], table[order, -1]])
+            table = np.column_stack([table[order, 0], table[order, -1]])
+            first, last = float(table[0, 0]), float(table[-1, 0])
+            positions = np.asarray(self._raw.positions, dtype=float)
+            start, end = float(positions.min()), float(positions.max())
+            if last < start or first > end:
+                # A GPS table (easting, northing, z) read this way gave every
+                # trace one elevation, the table's last.
+                raise ValueError(
+                    f"its first column runs {first:g}-{last:g}, off the line's "
+                    f"{start:g}-{end:g} m: it must be the distance along the line.")
+            tolerance = 0.01 * max(end - start, 1e-9)
+            if first > start + tolerance or last < end - tolerance:
+                self.log(f"The elevations cover {first:g}-{last:g} m of the {start:g}-{end:g} m "
+                         "line; the traces beyond take the elevation at the nearer end.", "warn")
+            self._file_elevation = table
         except Exception as exc:  # noqa: BLE001 - a bad table is reported, not raised
             self.log(f"Could not read the elevations: {exc}", "error")
             return
@@ -673,8 +741,12 @@ class GPRProcessingModule(BaseModule):
         self._raw = self._raw.with_data(self._raw.data, elevation=elevation)
 
     def _elevation(self) -> Optional[np.ndarray]:
-        profile = self._processed or self._raw
-        return None if profile is None else profile.elevation
+        # Raw first: a table just loaded is on the raw line, while the processed
+        # one holds the line before it until the processing runs again.
+        for profile in (self._raw, self._processed):
+            if profile is not None and profile.elevation is not None:
+                return profile.elevation
+        return None
 
     def _update_elevation_note(self) -> None:
         if self._elevation() is not None:
@@ -1067,9 +1139,9 @@ class GPRProcessingModule(BaseModule):
                 return self._agent_status()
             if action == "set_velocity":
                 if args.get("velocity_m_per_ns") is not None:
-                    self._velocity.setValue(float(args["velocity_m_per_ns"]))
+                    set_in_range(self._velocity, args["velocity_m_per_ns"], name="velocity_m_per_ns")
                 elif args.get("permittivity") is not None:
-                    self._permittivity.setValue(float(args["permittivity"]))
+                    set_in_range(self._permittivity, args["permittivity"], name="permittivity")
                 return self._agent_status()
             if action == "fit_hyperbola":
                 self._apex = (float(args["x_m"]), float(args["t_ns"]))
@@ -1114,14 +1186,14 @@ class GPRProcessingModule(BaseModule):
                    "agc_window_ns": self._agc_window}
         for key, box in numbers.items():
             if args.get(key) is not None:
-                box.setValue(float(args[key]))
+                set_in_range(box, args[key], name=key)
         if "background_traces" in args:
-            self._bg_window.setValue(int(args["background_traces"] or 0))
+            set_in_range(self._bg_window, args["background_traces"] or 0, int, name="background_traces")
         if "time_zero_ns" in args:
             manual = args["time_zero_ns"] is not None
-            self._zero_mode.setCurrentIndex(1 if manual else 0)
             if manual:
-                self._zero_time.setValue(float(args["time_zero_ns"]))
+                set_in_range(self._zero_time, args["time_zero_ns"], name="time_zero_ns")
+            self._zero_mode.setCurrentIndex(1 if manual else 0)
         if "gain" in args:
             index = self._gain.findData(str(args["gain"] or "none").lower())
             if index < 0:
@@ -1138,6 +1210,9 @@ class GPRProcessingModule(BaseModule):
             "steps": self.steps(),
             "velocity_m_per_ns": self._velocity.value(),
         }
+        if self._velocity_from_header:
+            status["velocity_source"] = ("the permittivity in the file's header, the value set on the "
+                                         "instrument, not a measurement of this ground")
         if self._raw is not None:
             status.update(source=self._raw.source, instrument=self._raw.instrument,
                           line=self._raw.describe(),

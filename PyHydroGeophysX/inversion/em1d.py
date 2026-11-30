@@ -244,6 +244,61 @@ def _log_resistivity_bounds(inv: Dict[str, Any]) -> "tuple[float, float]":
     return math.log10(lo), math.log10(hi)
 
 
+def _every_gate_has_a_stack_error(data: Optional[Dict[str, Any]]) -> bool:
+    """Whether the file recorded a positive stack error for every gate of ``data``."""
+    if not data:
+        return False
+    items = [dict(item) for item in dict(data.get("moments") or {}).values()] or [dict(data)]
+    for item in items:
+        recorded = np.asarray(item.get("relative_std", []), dtype=float).ravel()
+        times = np.asarray(item.get("times", []), dtype=float).ravel()
+        if not times.size or recorded.size != times.size:
+            return False
+        if not (np.all(np.isfinite(recorded)) and np.all(recorded > 0.0)):
+            return False
+    return True
+
+
+def validate_inversion_settings(inv: Dict[str, Any], *, method: str = "TDEM",
+                                data: Optional[Dict[str, Any]] = None) -> None:
+    """Refuse settings that no inversion can honour, saying which and why.
+
+    The solver does not stop on these: a relative error of 0 gives every gate an
+    uncertainty of the order of 1e-18 and a χ² of 1e11, and a smallest layer
+    thicker than the largest builds a grid that thins with depth. Both end as a
+    finished run with a model that means nothing.
+
+    ``data`` is a sounding as the reader returns it. A TDEM file that records a
+    stack error for every gate does not need a relative error on top of it, so
+    that one setting is allowed to be 0 then and only then.
+
+    Raises
+    ------
+    ValueError
+        With one sentence per problem.
+    """
+    problems = []
+    n_layers = int(inv.get("n_layers", 15))
+    explicit = np.asarray(inv.get("layer_thicknesses", []), dtype=float).ravel()
+    if n_layers > 2 and explicit.size != n_layers - 1:
+        low = float(inv.get("min_thickness", 1.0))
+        high = float(inv.get("max_thickness", 40.0))
+        if not (low > 0.0 and high > 0.0):
+            problems.append("The layer thicknesses must be above 0.")
+        elif low > high:
+            problems.append(
+                f"The smallest layer thickness ({low:g} m) is larger than the largest "
+                f"({high:g} m); the layers would thin with depth.")
+    rel = float(inv.get("rel_error", 0.05))
+    if rel <= 0.0 and not (str(method).upper() == "TDEM"
+                           and _every_gate_has_a_stack_error(data)):
+        problems.append(
+            "The relative error is 0, so a datum has no uncertainty and χ² has no "
+            "meaning. Set it above 0 (a few percent is typical).")
+    if problems:
+        raise ValueError(" ".join(problems))
+
+
 def _tdem_uncertainty(observed: np.ndarray, item: Dict[str, Any],
                       rel: float, floor: float,
                       min_rel: float = 0.0,
@@ -984,6 +1039,7 @@ def build_sounding_block(data: Dict[str, Any], geom: Dict[str, Any],
 def fdem_invert(data: Dict[str, Any], geom: Dict[str, Any], inv: Dict[str, Any],
                 log: LogFn = _noop) -> Dict[str, Any]:
     """Invert an FDEM sounding for a layered resistivity model (Occam 1D)."""
+    validate_inversion_settings(inv, method="FDEM", data=data)
     n_layers = int(inv.get("n_layers", 15))
     thick = _inversion_layer_thicknesses(inv)
     dobs_vec, unc_vec, forward_vec, jacobian_vec, _, freqs = _fdem_pieces(
@@ -1013,6 +1069,7 @@ def fdem_invert(data: Dict[str, Any], geom: Dict[str, Any], inv: Dict[str, Any],
 def tdem_invert(data: Dict[str, Any], geom: Dict[str, Any], inv: Dict[str, Any],
                 log: LogFn = _noop) -> Dict[str, Any]:
     """Invert a TDEM sounding for a layered resistivity model (Occam 1D)."""
+    validate_inversion_settings(inv, method="TDEM", data=data)
     try:
         from PyHydroGeophysX.forward.tdem_forward import TDEMForwardModeling
     except Exception as exc:  # noqa: BLE001
@@ -1062,6 +1119,7 @@ def tdem_joint_invert(
     log: LogFn = _noop,
 ) -> Dict[str, Any]:
     """Invert all available LM/HM gates at one station for one shared 1D model."""
+    validate_inversion_settings(inv, method="TDEM", data=data)
     try:
         from PyHydroGeophysX.forward.tdem_forward import TDEMForwardModeling
     except Exception as exc:  # noqa: BLE001

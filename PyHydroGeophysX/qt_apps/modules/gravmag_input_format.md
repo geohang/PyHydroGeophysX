@@ -1,6 +1,7 @@
 # Gravity / Magnetics input format
 
-Load a comma- or whitespace-delimited `.csv`, `.txt` or `.dat` station file.
+Load a comma-, semicolon-, tab- or whitespace-delimited `.csv`, `.txt` or `.dat`
+station file; a semicolon or tab file may write its decimals with commas.
 The first three columns are read in this order:
 
 | Column | Meaning / unit |
@@ -16,8 +17,10 @@ x,y,value
 ```
 
 - Choose the matching **Field type**. Use projected metre coordinates.
-- A header is optional; non-numeric leading rows and columns after the third
-  are ignored.
+- A header is optional and non-numeric leading rows are ignored. A fourth
+  column, when there is one, is read as each station's elevation in metres
+  (the panel then says "per-station z_m"): remove any other column, such as a
+  line number, from the file. Columns after the fourth are ignored.
 - Set body parameters and magnetic field inclination, declination and strength
   in the panel.
 - After loading, inspect the field and optionally remove a regional trend

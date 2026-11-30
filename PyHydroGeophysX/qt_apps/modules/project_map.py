@@ -25,7 +25,7 @@ from PyHydroGeophysX.qt_apps.widgets import length_units
 from PyHydroGeophysX.qt_apps.widgets.readout import toolbar_row
 from PyHydroGeophysX.qt_apps.workers import TaskWorker
 from PyHydroGeophysX.visualization.axis_units import (
-    set_length_axis, set_section_axes, to_display_length)
+    geographic_aspect, is_geographic_crs, set_length_axis, set_section_axes, to_display_length)
 from PyHydroGeophysX.visualization.basemap import TILE_SOURCES, basemap_image
 from PyHydroGeophysX.qt_apps import theme
 
@@ -193,7 +193,7 @@ class ProjectMapModule(BaseModule):
             actions.addWidget(button)
         ll.addLayout(actions)
         for text, callback in [('Add available result…', self._add_resource),
-                               ('Import point product CSV…', self._import_points)]:
+                               ('Import point product…', self._import_points)]:
             button = QPushButton(text)
             button.clicked.connect(callback)
             ll.addWidget(button)
@@ -910,7 +910,11 @@ class ProjectMapModule(BaseModule):
         points = ax.scatter(xy[:, 0], xy[:, 1], c=values, vmin=low, vmax=high,
                             cmap=self._section_cmap(entry, 'coolwarm'), s=20)
         ax.set(xlabel=f"Source X ({entry['crs']})", ylabel='Source Y', title=entry['name'])
-        ax.set_aspect('equal', adjustable='box')
+        # Whole coordinates, not an offset, and a degree of longitude drawn as
+        # short as it is on the ground.
+        ax.ticklabel_format(useOffset=False, style='plain')
+        ax.set_aspect(geographic_aspect(xy[:, 1]) if is_geographic_crs(entry.get('crs'))
+                      else 'equal', adjustable='box')
         self._section_fig.colorbar(points, ax=ax, label=entry['units'])
         self._section_drawn()
 
@@ -1328,8 +1332,14 @@ class ProjectMapModule(BaseModule):
                 QMessageBox.warning(self, 'Map export', str(exc))
 
     def _import_points(self):
-        path, _ = QFileDialog.getOpenFileName(self, 'Point product: x,y,value columns', '', 'CSV (*.csv)')
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Point product', '',
+            'Point products (*.csv *.g31 *.r31);;CSV: x,y,value columns (*.csv);;'
+            'Geonics EM31 (*.g31 *.r31)')
         if not path:
+            return
+        if path.lower().endswith(('.g31', '.r31')):
+            self._import_emi(path)
             return
         method, ok = QInputDialog.getItem(self, 'Survey method', 'Method',
             ['Gravity', 'Magnetics', 'ERT', 'EM', 'Seismic', 'GPR', 'IP', 'SP'], 0, True)
@@ -1340,15 +1350,56 @@ class ProjectMapModule(BaseModule):
             return
         try:
             from pathlib import Path
-            from PyHydroGeophysX.qt_apps.project_map import point_snapshot
+            from PyHydroGeophysX.qt_apps.project_map import (
+                known_projected_crs, local_placement_hint, point_snapshot, read_point_csv)
             from PyHydroGeophysX.qt_apps.widgets.map_export import save_snapshot_to_map
-            data = np.genfromtxt(path, delimiter=',', names=True, encoding='utf8')
-            xy = np.column_stack([np.atleast_1d(data[k]) for k in ('x', 'y')])
-            snapshot = point_snapshot(xy, data['value'], method, units, Path(path).stem)
+            xy, values = read_point_csv(path)
+            snapshot = point_snapshot(xy, values, method, units, Path(path).stem)
+            # The placement dialog opens at LOCAL: say so when the numbers are
+            # not local, and start it at the CRS the project's other layers use.
+            known = known_projected_crs(self._entries)
+            hint = local_placement_hint(xy, 'LOCAL', known)
+            if hint:
+                self.log(hint, 'warn')
+                if known:
+                    snapshot[0]['suggested_crs'] = known
             save_snapshot_to_map(self, *snapshot)
             self.refresh()
         except Exception as exc:
             QMessageBox.warning(self, 'Point product', str(exc))
+
+    def _import_emi(self, path):
+        """A Geonics EM31 survey: one map layer per component and dipole mode."""
+        from PyHydroGeophysX.data_processing.emi import MODES, read_geonics_g31
+        from PyHydroGeophysX.qt_apps.project_map import emi_snapshot
+        from PyHydroGeophysX.qt_apps.widgets.map_export import save_snapshot_to_map
+
+        try:
+            survey = read_geonics_g31(path)
+        except Exception as exc:
+            QMessageBox.warning(self, 'EM31 survey', str(exc))
+            return
+        choices = {}
+        for mode, mode_name in MODES.items():
+            count = int(np.sum(survey['mode'] == mode))
+            if count:
+                choices[f'Apparent conductivity (mS/m), {mode_name}: {count:,} readings'] = ('conductivity', mode)
+                choices[f'In-phase (ppt), {mode_name}: {count:,} readings'] = ('inphase', mode)
+        label, ok = QInputDialog.getItem(self, 'EM31 survey', 'Product to add', list(choices), 0, False)
+        if not ok:
+            return
+        component, mode = choices[label]
+        try:
+            meta, arrays = emi_snapshot(survey, component, mode)
+        except Exception as exc:
+            QMessageBox.warning(self, 'EM31 survey', str(exc))
+            return
+        unplaced = meta.pop('unplaced', 0)
+        if unplaced:
+            self.log(f"{survey['file']}: {unplaced:,} {MODES[mode]} readings have no GPS position "
+                     'and are left out.', 'warn')
+        save_snapshot_to_map(self, meta, arrays)
+        self.refresh()
 
     def _add_resource(self):
         resources = [r for r in self.state.geophysical_resources.values() if r.get('role') == 'model']
@@ -1434,11 +1485,15 @@ class ProjectMapModule(BaseModule):
                 {'name': 'export_grid', 'args': {'path': 'str (.asc or .csv)'},
                  'desc': 'Write the interpolated surface as an ESRI ASCII grid or a point table.'},
                 {'name': 'import_points',
-                 'args': {'path': 'CSV with x,y,value columns', 'method': 'str', 'units': 'str',
-                          'crs': "'LOCAL' (default) or a CRS such as EPSG:32613",
+                 'args': {'path': 'CSV with x,y,value columns, or a Geonics EM31 .G31 file',
+                          'method': 'str (CSV only)', 'units': 'str (CSV only)',
+                          'crs': "CSV only: 'LOCAL' (default) or a CRS such as EPSG:32613",
+                          'component': "EM31 only: 'conductivity' (default, mS/m) or 'inphase' (ppt)",
+                          'mode': "EM31 only: dipole mode 'V' (default) or 'H'",
                           'name': 'str (optional)'},
                  'desc': ('Add a point product (gravity, magnetics...) to the map at the x,y '
-                          'the file gives, in the CRS named.')},
+                          'the file gives, in the CRS named. An EM31 survey is placed at its '
+                          'own GPS positions, one component and dipole mode per layer.')},
                 {'name': 'compare_well',
                  'args': {'well': 'well id', 'within_m': 'number (optional, default 50)'},
                  'desc': ("Select the wells layer and one of its wells: its lithology, logs and "
@@ -1468,7 +1523,8 @@ class ProjectMapModule(BaseModule):
             'export_grid': lambda: self._agent_export_grid(args.get('path')),
             'import_points': lambda: self._agent_import_points(
                 args.get('path'), args.get('method'), args.get('units'),
-                args.get('crs') or 'LOCAL', args.get('name')),
+                args.get('crs') or 'LOCAL', args.get('name'),
+                args.get('component') or 'conductivity', args.get('mode') or 'V'),
             'compare_well': lambda: self._agent_compare_well(args.get('well'),
                                                              args.get('within_m')),
             'refresh': lambda: (self.refresh(), self._agent_status())[1],
@@ -1504,8 +1560,13 @@ class ProjectMapModule(BaseModule):
         }
 
     def _agent_compare_well(self, well, within=None):
-        """Select the wells layer holding ``well`` and compare it; report in numbers."""
-        for entry in self._entries:
+        """Select the wells layer holding ``well`` and compare it; report in numbers.
+
+        The newest such layer: wells added again after an edit make another
+        layer, and the oldest answered with the logs before the edit.
+        """
+        for entry in sorted(self._entries, key=lambda e: str(e.get('created_at', '')),
+                            reverse=True):
             if entry['kind'] != 'wells':
                 continue
             try:
@@ -1690,30 +1751,44 @@ class ProjectMapModule(BaseModule):
                            f"({layer}) in {entry['crs']} to {path}.")
         return {'status': 'ok', 'path': str(path), 'method': result.get('method')}
 
-    def _agent_import_points(self, path, method, units, crs='LOCAL', name=None):
+    def _agent_import_points(self, path, method, units, crs='LOCAL', name=None,
+                             component='conductivity', mode='V'):
         """Add a point product without the placement dialog: a point product
-        carries its own x,y, so the only choice the dialog asks for is the CRS."""
+        carries its own x,y, so the only choice the dialog asks for is the CRS.
+        An EM31 survey carries longitude and latitude, so it asks for none."""
         from pathlib import Path
 
-        from PyHydroGeophysX.qt_apps.project_map import ProjectMapStore, point_snapshot
+        from PyHydroGeophysX.qt_apps.project_map import (
+            ProjectMapStore, emi_snapshot, known_projected_crs, local_placement_hint,
+            point_snapshot, read_point_csv)
 
         if not path or not Path(str(path)).is_file():
             return {'status': 'failed', 'error': f'Not found: {path}'}
-        if not method or units is None:
+        emi = Path(str(path)).suffix.lower() in ('.g31', '.r31')
+        if not emi and (not method or units is None):
             return {'status': 'failed', 'error': "Provide 'method' and 'units'."}
-        crs = str(crs or 'LOCAL').strip()
+        crs = 'EPSG:4326' if emi else str(crs or 'LOCAL').strip()
+        unplaced, hint = 0, ''
         try:
             store = self.state.ensure_results_store()
             if store.read_only:
                 return {'status': 'failed', 'error': 'This project is read-only.'}
-            if crs.upper() != 'LOCAL':
-                from pyproj import CRS
-                CRS.from_user_input(crs)
-            data = np.genfromtxt(str(path), delimiter=',', names=True, encoding='utf8')
-            xy = np.column_stack([np.atleast_1d(data[k]) for k in ('x', 'y')])
-            meta, arrays = point_snapshot(xy, data['value'], str(method), str(units),
-                                          Path(str(path)).stem)
-            meta.update(source_module=self.module_key, source_file=Path(str(path)).name)
+            if emi:
+                from PyHydroGeophysX.data_processing.emi import read_geonics_g31
+
+                survey = read_geonics_g31(path)
+                meta, arrays = emi_snapshot(survey, str(component), str(mode).upper())
+                unplaced = meta.pop('unplaced', 0)
+            else:
+                if crs.upper() != 'LOCAL':
+                    from pyproj import CRS
+                    CRS.from_user_input(crs)
+                xy, values = read_point_csv(path)
+                meta, arrays = point_snapshot(xy, values, str(method), str(units),
+                                              Path(str(path)).stem)
+                meta['source_file'] = Path(str(path)).name
+                hint = local_placement_hint(xy, crs, known_projected_crs(self._entries))
+            meta['source_module'] = self.module_key
             entry = ProjectMapStore(store.root).add(meta, arrays, arrays['survey_xy'], crs,
                                                     str(name or meta['label']))
         except Exception as exc:  # noqa: BLE001
@@ -1721,4 +1796,11 @@ class ProjectMapModule(BaseModule):
         self.state.map_selected_id = entry['id']
         self.log(f"Saved '{entry['name']}' to Project Map.", 'success')
         self.refresh()
-        return {'status': 'ok', 'survey': entry['id'], 'name': entry['name'], 'crs': crs}
+        result = {'status': 'ok', 'survey': entry['id'], 'name': entry['name'], 'crs': crs}
+        if emi:
+            result['readings_without_position'] = unplaced
+        if hint:
+            # Placed as asked, and said so: the layer sits far from every other.
+            self.log(hint, 'warn')
+            result['warning'] = hint
+        return result

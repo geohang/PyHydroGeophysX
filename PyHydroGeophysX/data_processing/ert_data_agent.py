@@ -189,17 +189,6 @@ try:
 except Exception as e:
     _notify(f"[PyHydroGeophysX] PyGIMLi import failed: {e}")
 
-# Check SimPEG availability
-try:
-    import simpeg as _simpeg
-    _notify(f"[PyHydroGeophysX] SimPEG loaded successfully (version {_simpeg.__version__})")
-except Exception as e:
-    try:
-        import SimPEG as _simpeg
-        _notify(f"[PyHydroGeophysX] SimPEG loaded successfully (version {_simpeg.__version__})")
-    except Exception as fallback_error:
-        _notify(f"[PyHydroGeophysX] SimPEG not available: {fallback_error or e}")
-
 
 # =============================================================================
 # READERS
@@ -650,6 +639,25 @@ def _normalize_instrument_name(instrument: str) -> str:
     if "prime" in token.split() or "resimgr" in token:
         return "PRIME/RESIMGR"
     return instrument
+
+
+def _bert_reads_apparent_resistivity(data_file_path: Path) -> bool:
+    """Whether a BERT file's readings are apparent resistivities with no
+    resistance beside them: the data header (its second ``#`` line) names the
+    unified format's ``rhoa`` column and no ``r`` column, in any case. ResIPy
+    then renames rhoa to 'app' and forms the resistance itself."""
+    headers = []
+    try:
+        with open(data_file_path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.lstrip().startswith("#"):
+                    headers.append(line.lstrip()[1:].split())
+                    if len(headers) == 2:
+                        break
+    except OSError:
+        return False
+    tokens = {token.lower() for token in headers[-1]} if len(headers) == 2 else set()
+    return 'rhoa' in tokens and 'r' not in tokens
 
 
 def _looks_like_abem_lund_file(data_file_path: Path) -> bool:
@@ -2007,7 +2015,14 @@ def load_ert_resipy(
     resist_col = next((c for c in ['resist', 'R', 'r', 'resistance'] if c in df.columns), None)
     if resist_col is None:
         raise RuntimeError("Cannot find resistance column in data. DAS-1 data should have 'resist' column.")
-    
+    # A BERT file that gives apparent resistivity and its own k (a topography-
+    # aware code's, say): ResIPy forms a resistance from it with factors of its
+    # own, a flat ground's ('K'), and the file's ('k') went unused. Over a 2 m
+    # hill those resistances were 1.26 times the measured ones. The file's
+    # apparent resistivity is read with its own k instead, kept as k_file.
+    bert_own_k = (instrument == 'BERT' and {'app', 'k'} <= set(df.columns)
+                  and _bert_reads_apparent_resistivity(data_file_path))
+
     print(f"   Loaded {len(df)} raw resistance measurements from {instrument}")
 
     # Step 2: Update electrode positions from external file
@@ -2179,7 +2194,8 @@ def load_ert_resipy(
     v_col = next((c for c in ['u', 'U', 'v', 'V', 'voltage', 'dV'] if c in df.columns), None)
     r_col = next((c for c in ['resist', 'R', 'r', 'resistance'] if c in df.columns), None)
     # BERT/PyGIMLi format uses 'rhoa' for apparent resistivity directly
-    rhoa_col = next((c for c in ['rhoa', 'rhoA', 'Rhoa', 'app_res'] if c in df.columns), None)
+    rhoa_col = ('app' if bert_own_k else
+                next((c for c in ['rhoa', 'rhoA', 'Rhoa', 'app_res'] if c in df.columns), None))
     if rhoa_col is not None:
         app_res_source = "rhoa"
     elif r_col is not None or (v_col is not None and i_col is not None):

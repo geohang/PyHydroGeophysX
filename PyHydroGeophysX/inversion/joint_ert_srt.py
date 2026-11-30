@@ -409,6 +409,9 @@ class JointERTSRTInversion(InversionBase):
         self.ert_fop = ert.ERTModelling()
         self.ert_fop.setData(self.ert_data)
         self.ert_fop.setMesh(self.ert_grid)
+        # New operators have solved nothing yet.
+        self._ert_held = None
+        self._srt_held = None
 
         self.srt_manager = TravelTimeManager()
         self.srt_manager.setData(self.srt_data)
@@ -450,10 +453,36 @@ class JointERTSRTInversion(InversionBase):
 
         self._setup_complete = True
 
+    @staticmethod
+    def _last_solve(held, model: np.ndarray, solve):
+        """``(held, response)``: the operator's response to ``model``.
+
+        ``held`` is ``(model, response)`` of the operator's last solve. When
+        ``model`` is that one the response is handed back and the operator not
+        run again; an iteration otherwise solved one model three times (the
+        trial the line search accepted, the misfit report and the next
+        Jacobian). Only the last solve is held, so an ERT operator that is not
+        run still holds the potentials of ``model``, which its Jacobian reads.
+        """
+        if held is not None and np.array_equal(held[0], model):
+            return held, held[1].copy()
+        response = np.asarray(solve(pg.Vector(model)), dtype=float).ravel()
+        return (model.copy(), response), response.copy()
+
+    def _ert_response(self, rho: np.ndarray) -> np.ndarray:
+        """The linear ERT response to ``rho``, clipped as the log needs it."""
+        self._ert_held, dr_lin = self._last_solve(
+            getattr(self, "_ert_held", None), rho, self.ert_fop.response)
+        return np.clip(dr_lin, 1e-12, None)
+
+    def _srt_response(self, slowness: np.ndarray) -> np.ndarray:
+        self._srt_held, dt = self._last_solve(
+            getattr(self, "_srt_held", None), slowness, self.srt_fop.response)
+        return dt
+
     def _ert_forward_and_jac(self, mr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         rho = np.exp(np.asarray(mr, dtype=float).ravel())
-        dr_lin = np.asarray(self.ert_fop.response(pg.Vector(rho)), dtype=float).ravel()
-        dr_lin = np.clip(dr_lin, 1e-12, None)
+        dr_lin = self._ert_response(rho)
         dr = self._as_col(np.log(dr_lin))
 
         self.ert_fop.createJacobian(pg.Vector(rho))
@@ -465,13 +494,11 @@ class JointERTSRTInversion(InversionBase):
 
     def _ert_forward(self, mr: np.ndarray) -> np.ndarray:
         rho = np.exp(np.asarray(mr, dtype=float).ravel())
-        dr_lin = np.asarray(self.ert_fop.response(pg.Vector(rho)), dtype=float).ravel()
-        dr_lin = np.clip(dr_lin, 1e-12, None)
-        return self._as_col(np.log(dr_lin))
+        return self._as_col(np.log(self._ert_response(rho)))
 
     def _srt_forward_and_jac(self, mv: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         slowness = np.exp(np.asarray(mv, dtype=float).ravel())
-        dt = self._as_col(np.asarray(self.srt_fop.response(pg.Vector(slowness)), dtype=float))
+        dt = self._as_col(self._srt_response(slowness))
 
         self.srt_fop.createJacobian(pg.Vector(slowness))
         J_lin = self._jacobian_keep_sparse(self.srt_fop.jacobian())
@@ -486,7 +513,7 @@ class JointERTSRTInversion(InversionBase):
 
     def _srt_forward(self, mv: np.ndarray) -> np.ndarray:
         slowness = np.exp(np.asarray(mv, dtype=float).ravel())
-        return self._as_col(np.asarray(self.srt_fop.response(pg.Vector(slowness)), dtype=float))
+        return self._as_col(self._srt_response(slowness))
 
     @staticmethod
     def _quad_norm(W, vec: np.ndarray) -> float:
@@ -642,6 +669,10 @@ class JointERTSRTInversion(InversionBase):
     def run(self) -> JointERTSRTResult:
         if not self._setup_complete:
             self.setup()
+        # The operators may have been run from outside since the last run, so
+        # what they hold is not known: each solves its first model again.
+        self._ert_held = None
+        self._srt_held = None
 
         rho_bounds = self.parameters["ert_bounds"]
         vel_bounds = self.parameters["srt_velocity_bounds"]
@@ -864,8 +895,7 @@ class JointERTSRTInversion(InversionBase):
         # --- ERT coverage (same as ERTInversion) ---
         try:
             ert_model_lin = np.exp(mr)
-            dr_lin = np.asarray(self.ert_fop.response(pg.Vector(ert_model_lin)), dtype=float).ravel()
-            dr_lin = np.clip(dr_lin, 1e-12, None)
+            dr_lin = self._ert_response(ert_model_lin)
             self.ert_fop.createJacobian(pg.Vector(ert_model_lin))
             covTrans = pg.core.coverageDCtrans(
                 self.ert_fop.jacobian(),

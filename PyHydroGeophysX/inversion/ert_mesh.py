@@ -103,8 +103,10 @@ def load_inversion_mesh(mesh_path: str | Path, data=None,
         mesh = built["mesh"]
     else:
         mesh = pg.load(str(path))
-    if mesh is None or int(mesh.cellCount()) == 0:
-        raise ValueError(f"{path.name} loaded no cells; is it a mesh file?")
+    # pg.load reads a table as a DataMap and an unknown file as None.
+    if not isinstance(mesh, pg.Mesh) or int(mesh.cellCount()) == 0:
+        raise ValueError(f"{path.name} holds no mesh cells; give a mesh file "
+                         "(.bms, .vtk, .msh, .node/.ele or an E4D .cfg).")
 
     markers = np.asarray([c.marker() for c in mesh.cells()], dtype=int)
     invertible = int((markers > 1).sum())

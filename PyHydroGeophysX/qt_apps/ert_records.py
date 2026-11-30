@@ -96,7 +96,7 @@ def reciprocal_pairing(scores: Any) -> Dict[str, Any]:
     )
 
     key, _sign = _reciprocal_key(scores)
-    exchanged = pd.Series(_reciprocal_direction(scores, key), index=scores.index)
+    exchanged = pd.Series(_reciprocal_direction(scores), index=scores.index)
     paired = ((~exchanged).groupby(key).transform("any")
               & exchanged.groupby(key).transform("any"))
     error = scores["reciprocalErrRel"].to_numpy(dtype=float)
@@ -704,6 +704,7 @@ def qc_threshold_rows(qc: Mapping[str, Any]) -> List[Tuple[str, str]]:
         ("Average each reciprocal pair (check 0)",
          f"on; the pair's difference is its error, at least {100.0 * floor:g} %"
          if qc.get("average_reciprocals") else "off"),
+        ("Apparent resistivity not 0 (no reading)", "always on"),
         ("Apparent resistivity range", f"{qc['min_rhoa']:g} to {qc['max_rhoa']:g} ohm-m"),
         ("Relative error (err column)",
          f"<= {qc['max_error']:g} %" if qc["max_error"] > 0 else "off"),

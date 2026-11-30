@@ -16,6 +16,8 @@ from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
                                QVBoxLayout, QWidget)
 
+from PyHydroGeophysX._internal.utils import passes_windows_path_limit
+
 LogFn = Callable[..., None]
 #: One offer in a module's export menu: what it writes, and how to write it.
 ExportAction = Tuple[str, Callable[[], Any]]
@@ -631,7 +633,28 @@ class BaseModule(QWidget):
             self.module_key, operation_id, workflow_id, label=label
         )
         self._open_run_log(handle, operation_id)
+        self._warn_deep_run_folder(handle)
         return handle
+
+    #: Characters a run's files take below its folder, the deepest seen
+    #: (``outputs\ert3d_forward\forward_3d_resistivity.vtk`` and the like).
+    _RUN_FILE_DEPTH = 85
+
+    def _warn_deep_run_folder(self, handle: Any) -> None:
+        """Say, once a session, when a run's files can pass Windows' 260 characters.
+
+        PyGIMLi writes through the narrow C runtime, which cannot open a longer
+        path: a run deep in a OneDrive project failed writing its own outputs.
+        """
+        run_dir = str(getattr(handle, "run_dir", "") or "")
+        if (getattr(self, "_deep_folder_said", False)
+                or not passes_windows_path_limit(run_dir, self._RUN_FILE_DEPTH)):
+            return
+        self._deep_folder_said = True
+        self.log(f"This run's folder is {len(run_dir)} characters long, and the files a run "
+                 "writes inside it can pass Windows' 260-character limit, where PyGIMLi "
+                 "cannot write them. Keep the project in a shorter folder (such as "
+                 "C:\\Projects\\<name>).", "warn")
 
     def finish_persisted_run(self, result: Any, operation_id: str = "") -> None:
         self.state.finish_run(self.module_key, result, operation_id)
