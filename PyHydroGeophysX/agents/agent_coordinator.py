@@ -405,7 +405,7 @@ class AgentCoordinator:
                 warnings_out.append(
                     "PyGIMLi is not installed or cannot be imported. "
                     "ERT/seismic steps will fail at runtime. "
-                    "Install via: conda install -c gimli pygimli"
+                    'Install via: pip install "pyhydrogeophysx[geophysics]"'
                 )
 
         needs_gmsh = any("Mesh" in a for a in agent_names)

@@ -68,14 +68,14 @@ pip install -e ".[geophysics]"
 
 ### With a coding agent (Claude Code, Codex)
 
-The install has two decisions that trip people up: whether to reach for pip or
-conda, and whether this machine can use the CUDA build. Both pip and conda are
-correct in different environments, and picking the wrong one leaves two builds of
-VTK or Qt on the path. The GPU question is worse, because a CPU-only Torch wheel
-installs without complaint and the CUDA engine then quietly falls back.
+Three things trip installs up. Mixing pip and conda leaves two builds of NumPy,
+VTK or Qt on the path. A later pip install can quietly swap NumPy under PyGIMLi:
+`pip install resipy` does this. And a CPU-only Torch wheel installs without
+complaint, so the GPU engine then quietly falls back to the CPU.
 
-Paste the block below into Claude Code or Codex. It checks the machine, installs
-the matching build, and runs a small example before reporting success.
+Paste the block below into Claude Code or Codex. It builds a new environment from
+`environment.yml`, dry-runs every later pip install, and runs a small example
+before reporting success.
 
 ```text
 Help me install PyHydroGeophysX and verify it on this computer.
@@ -83,82 +83,105 @@ Repository: https://github.com/geohang/PyHydroGeophysX
 Official instructions: https://geohang.github.io/PyHydroGeophysX/installation.html
 Desktop guide: https://geohang.github.io/PyHydroGeophysX/agents/desktop_studio.html
 
-1. Inspect my OS, Python executable/version, available environment managers,
-   and existing NumPy, Qt, VTK and geophysical packages. Ask whether I want
-   Desktop Studio, Python workflows, or both, and which methods I need.
-   Do not assume Conda exists or infer all package origins from NumPy alone.
+1. Inspect my OS, CPU, NVIDIA GPU and driver (if any), environment managers,
+   and any existing PyHydroGeophysX checkout or environment. Ask whether I
+   want Desktop Studio, Python workflows, or both; which methods I need;
+   whether I want the GPU engine ADTLERT (NVIDIA GPU, Python 3.11+); and
+   whether I want ResIPy for more ERT instrument formats (GPL-3.0).
+   Show the plan before changing anything.
 
-2. Read the current official installation instructions and package metadata.
-   Prefer a dedicated environment with a supported Python version. If I ask
-   to reuse an environment, inspect its binary dependencies first. Use its
-   existing package manager for those dependencies; avoid duplicate pip/Conda
-   Qt and VTK installations. Show the plan before changing the environment.
+2. Install into a new environment. Do not use base, and do not reuse or
+   repair an existing environment unless I ask; one made from an older
+   environment.yml (PyGIMLi from the gimli conda channel) is best replaced.
+   With conda, use the repository's environment.yml. It gives Python 3.12
+   and installs NumPy 2 and PyGIMLi with its compiled core (pgcore) from pip:
+     git clone https://github.com/geohang/PyHydroGeophysX.git
+     cd PyHydroGeophysX
+     conda env create -f environment.yml
+     conda activate pyhydrogeophysx
+   Clone into a new folder; never overwrite an existing checkout. Without
+   git, download the repository ZIP and unpack it into a new folder. If an
+   environment called pyhydrogeophysx exists, ask me for another name
+   (conda env create -n <name> -f environment.yml). On Windows, do not
+   install PyGIMLi from the gimli channel: that build needs NumPy 1.26. If
+   pip finds no pgcore wheel (macOS before 26, Intel Macs), use the gimli
+   channel recipe on the installation page. Without conda, make a Python 3.12
+   venv and pip install the packages environment.yml lists. Run every later
+   command with this environment's interpreter (python -m pip ...).
 
-3. Choose a released package or source checkout explicitly. For a release,
-   use python -m pip install with the appropriate extras from the official
-   instructions. For source, locate an existing checkout or download the
-   official repository into a new directory, then enter the directory that
-   contains pyproject.toml before using an editable install. Do not overwrite
-   an existing checkout. Every pip command must use the chosen interpreter.
-   For updates, locate the checkout currently imported by that interpreter;
-   do not create another clone or worktree unless I request it. Record:
+3. Record the versions the rest of the install must keep:
+     python -c "import numpy, pygimli; print(numpy.__version__, pygimli.__version__)"
+   Run each later pip install with --dry-run first. If it would remove or
+   replace numpy, pygimli or pgcore (or torch, once installed), stop and
+   show me instead of installing. Do not mix conda and pip copies of NumPy,
+   Qt or VTK in one environment.
+
+4. Install PyHydroGeophysX from the checkout with the extras I need:
+     python -m pip install -e ".[geophysics]"                      workflows
+     python -m pip install -e ".[geophysics,desktop,desktop-3d]"   + Studio
+   Add other extras from the installation page only if I need them. Record:
      python -c "import sys, PyHydroGeophysX; print(sys.executable); print(PyHydroGeophysX.__file__)"
-   An editable source folder and an environment's Scripts launcher are normally
-   in different locations; that alone does not indicate a broken installation.
+   For an update, use the checkout this interpreter already imports (git
+   pull, then the same pip command); do not make another clone unless I ask.
 
-4. Start with the CPU setup unless GPU acceleration is needed and supported.
-   For CUDA, inspect the NVIDIA GPU, driver, OS, Python and dependency support.
-   nvidia-smi reports driver capability, not the installed CUDA toolkit.
-   Select a compatible PyTorch/CuPy/cuDSS combination using current official
-   instructions; do not assume any CUDA 12 driver supports every CUDA wheel.
-   Never install competing CuPy variants. If torch.cuda.is_available() is
-   False, inspect the wheel, driver and device availability before diagnosing
-   the cause. Report an unsupported GPU configuration and offer the CPU path.
+5. ResIPy, only if I asked for it. ResIPy 3.6 asks pip for numpy<2, so
+   "pip install resipy" would downgrade NumPy under PyGIMLi, and the [ert]
+   extra settles for the older ResIPy 3.5. ResIPy 3.6 runs with NumPy 2 but
+   not with pandas 3, so install it without its dependencies:
+     python -m pip install resipy==3.6.6 --no-deps
+     python -m pip install requests psutil chardet "pandas>=2.2,<3"
+     python -c "from resipy import Project; print('ResIPy OK')"
+   pip then prints an ERROR line saying resipy requires numpy<2.0.0, and
+   pip check repeats it. That is expected, not a failed install.
 
-5. Verify imports, the installed version and required engines. Download only
-   the small example files needed for a check, using a downloader suitable
-   for this OS, into a new test directory. Run a short example and report
-   finite results, any warnings and the engine that actually executed.
-   If testing ADTLERT, use a dataset without remote electrodes (pole arrays
-   need adtlert 0.3 or later);
-   report a fallback rather than claiming that GPU execution succeeded.
-   For ADTLERT, also run the three isolated checks (runtime, single, time-lapse):
+6. GPU engine ADTLERT, only if I asked for it and have an NVIDIA GPU.
+   Install a CUDA build of Torch first, chosen for my driver from
+   https://pytorch.org/get-started/locally/ (for example cu128), then the extra:
+     python -m pip install torch --index-url https://download.pytorch.org/whl/cu128
+     python -m pip install -e ".[adtlert]"
+     python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+   The version must carry +cu and the check must print True: a CPU-only
+   Torch installs without complaint and ADTLERT then falls back to the CPU
+   engine. nvidia-smi reports what the driver supports, not an installed
+   toolkit. Never install competing CuPy variants. Then run the three
+   isolated checks (runtime, single survey, time-lapse) and let them finish:
      python -m PyHydroGeophysX.inversion.adtlert_diagnostics --report gpu-check.json
-   Wait for the command to finish and inspect every stage's exit code and JSON
-   result. CUDA availability, a passing single-survey test, or Studio self-test
-   alone does not verify GPU time-lapse. A traceback line alone does not prove
-   that a process crashed; preserve the complete log and final exit status.
-   If this command is unavailable in an older release, report time-lapse as
-   unverified and use the matching release's documented test, or offer an update.
-   On failure, retain gpu-check.json and report each capability separately.
-   OpenMP conflicts can affect Intel or AMD CPUs. Do not set KMP_DUPLICATE_LIB_OK,
-   delete/rename DLLs, disable line search, or patch NumPy to make a check pass.
-   Do not modify source algorithms as part of installation unless I explicitly
-   request a code fix. Offer the CPU engine and verify it independently;
-   do not reinstall the same package combination repeatedly.
-   After successful verification, save python -m pip freeze and, for Conda,
-   conda env export. These record this tested machine; they are not a universal
-   GPU compatibility guarantee. Re-run the checks after dependency updates.
+   Report each stage's exit code and result, and keep gpu-check.json on a
+   failure. CUDA availability or a passing single survey does not verify
+   time-lapse. If a run reports "OMP: Error #15", follow the installation
+   page's section on conflicting OpenMP runtimes. Never set
+   KMP_DUPLICATE_LIB_OK, delete or rename DLLs, disable line search or patch
+   NumPy to make a check pass. Report an unsupported GPU and offer the CPU
+   engine.
 
-6. For Desktop Studio, install the desktop extras and the engines needed for
-   my methods, then run:
-     python -m PyHydroGeophysX.qt_apps.launcher --self-test
-   Launch the application and give me the exact command to reopen it.
-   Report the environment name, installation path and any unverified features.
+7. Verify, in a new test folder:
+   - the versions recorded in step 3 are unchanged;
+   - the CPU quick start in the README (line2.dat, max_iterations=4) prints
+     engine pyhydro and a finite chi2; with ADTLERT, the GPU quick start
+     (e4d.ohm) prints adtlert -> adtlert. Report a fallback as a fallback;
+   - for Desktop Studio, python -m PyHydroGeophysX.qt_apps.launcher --self-test
+     passes; then launch it with pyhydrogeophysx-studio and give me the
+     exact commands to reopen it (activate the environment, then
+     pyhydrogeophysx-studio);
+   - with ResIPy, the Studio's ERT page shows "ResIPy ready".
+   After the checks pass, save python -m pip freeze and conda env export.
+   They record this machine; they are not a lockfile for others.
 
-   For AQUAH Auto to report, keep provider/model/API key settings in the right
-   assistant panel. The OpenAI default is gpt-5.6-luna with medium reasoning.
-   Folder classification sends filenames and short previews to that provider;
-   report whether a real API call was verified or only offline tests passed.
-   RAG uses local reference text. If I request MCP integration, install the
-   optional mcp extra and test the stdio server's list_workflows tool. Leave
-   numerical recipe execution disabled unless I request --allow-run.
-   Never claim that a generic DEM/XYZ file was used by an inversion merely
-   because the classifier recognized it; verify the supported geometry adapter.
+8. AQUAH, the Studio's AI assistant: keep provider, model and API key
+   settings in the assistant panel on the right. The OpenAI default is
+   gpt-5.6-luna with medium reasoning. Folder classification sends filenames
+   and short previews to that provider; report whether a real API call was
+   verified or only offline tests passed. RAG uses local reference text. If
+   I ask for MCP, install the mcp extra and test the stdio server's
+   list_workflows tool; leave recipe execution off unless I ask for
+   --allow-run. Never claim that a generic DEM/XYZ file was used by an
+   inversion because the classifier recognized it.
 
-Do not delete environments, overwrite projects, or accept third-party Terms
-of Service on my behalf. If a step needs my action, explain what to do.
-Do not report success while required verification is failing.
+Do not delete environments, overwrite projects, accept third-party Terms of
+Service on my behalf, or change source code during installation unless I ask
+for a code fix. If a step needs my action, explain what to do. Do not
+reinstall the same package combination repeatedly, and do not report success
+while a required check is failing.
 ```
 
 ### Optional extras
@@ -166,7 +189,7 @@ Do not report success while required verification is failing.
 | Extra | Packages installed |
 |---|---|
 | `geophysics` | pygimli, simpeg, pymatsolver, flopy, pftools, threadpoolctl, numba |
-| `ert` | resipy (reads more ERT instrument formats; GPL-3.0, so it is a separate choice) |
+| `ert` | resipy (reads more ERT instrument formats; GPL-3.0, so it is a separate choice). With NumPy 2, install it [without its dependencies](https://geohang.github.io/PyHydroGeophysX/installation.html#install-resipy) instead |
 | `hydrology` | h5py (the ATS and PFLOTRAN output readers) |
 | `adtlert` | adtlert (Torch, cuDSS, NVRTC) and pygimli (Python 3.11+; Linux recommended) |
 | `desktop` | PySide6, pyqtgraph, qtawesome, pyproj, psutil, pypdf, numpy, pandas |

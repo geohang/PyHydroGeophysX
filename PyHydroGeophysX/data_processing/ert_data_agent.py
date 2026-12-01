@@ -41,7 +41,10 @@ from PyHydroGeophysX.data_processing.ert_formats import (
 #
 #   1. ResIPy, when it is installed. It reads the widest set of instrument
 #      formats, so it is preferred whenever it imports.
-#        pip install "PyHydroGeophysX[ert]"      (or: pip install resipy)
+#        pip install resipy==3.6.6 --no-deps      (ResIPy 3.6 declares numpy<2
+#        pip install requests psutil chardet "pandas>=2.2,<3"
+#                                                  but runs with NumPy 2; not
+#                                                  with pandas 3)
 #        https://gitlab.com/hkex/resipy
 #   2. The readers in this module and in ``ert_formats``. They cover the
 #      formats this package needs most and carry no compiled extension, which
@@ -62,6 +65,8 @@ def _notify(message: str) -> None:
     print(message, file=sys.stderr)
 
 
+RESIPY_INSTALL_URL = ("https://geohang.github.io/PyHydroGeophysX/"
+                      "installation.html#install-resipy")
 _RESIPY_ERROR = None
 _RESIPY_MISSING = False        # True when it is absent rather than broken
 _HAS_RESIPY = False
@@ -83,8 +88,12 @@ def resipy_install_hint(*, verbose: bool = True) -> str:
     """
     lines = [
         "ResIPy is the recommended ERT reader: it covers more instrument "
-        "formats than this package reads on its own.",
-        '    pip install "PyHydroGeophysX[ert]"        (or: pip install resipy)',
+        "formats than this package reads on its own. ResIPy 3.6 asks pip for "
+        "numpy<2 but runs with NumPy 2 (not with pandas 3), so install it "
+        "without its dependencies and pip keeps the NumPy PyGIMLi needs:",
+        "    pip install resipy==3.6.6 --no-deps",
+        '    pip install requests psutil chardet "pandas>=2.2,<3"',
+        "Details: " + RESIPY_INSTALL_URL,
     ]
     if _RESIPY_ERROR and not _RESIPY_MISSING:
         lines += [
@@ -95,12 +104,9 @@ def resipy_install_hint(*, verbose: bool = True) -> str:
         lines += [
             "",
             "If the install or the import fails:",
-            "  * a compiler or build error: ResIPy carries compiled solvers, and "
-            "a cloud image or slim container often has no toolchain. Try "
-            "'pip install --only-binary :all: resipy', or build the environment "
-            "from conda-forge.",
-            "  * an import error after a successful install: usually a NumPy or "
-            "Python version mismatch. 'pip check' names the conflict.",
+            "  * an import error after a successful install: usually a missing "
+            "dependency or a Python version mismatch. 'pip check' names it; its "
+            "note that resipy requires numpy<2.0.0 is expected.",
             "  * no network: install it into the image ahead of time; the readers "
             "below need nothing extra and will keep working meanwhile.",
         ]
@@ -124,7 +130,9 @@ except ModuleNotFoundError as e:
     _RESIPY_MISSING = True
     _RESIPY_ERROR = str(e)
     _notify("[PyHydroGeophysX] ResIPy is not installed; using this package's "
-            'own readers. Install with: pip install "PyHydroGeophysX[ert]"')
+            "own readers. To add it without changing NumPy: pip install "
+            "resipy==3.6.6 --no-deps, then pip install requests psutil chardet "
+            f'"pandas>=2.2,<3" ({RESIPY_INSTALL_URL})')
 except Exception as e:
     # Installed but unusable: a build artifact, a binary mismatch, a broken
     # dependency. Worth saying so, because the fix is not another install.
@@ -794,7 +802,7 @@ def _needs_resipy(instrument: str):
         removed = (
             f"PyHydroGeophysX 0.3.0 read {instrument} files without ResIPy; since "
             "0.5.0 they need ResIPy, an optional dependency under its own GPL-3.0 "
-            "license:\n    pip install resipy\n\n")
+            "license.\n\n")
 
     def _raise(fname):
         raise NotImplementedError(
@@ -1910,12 +1918,13 @@ def load_ert_resipy(
         ):
             raise RuntimeError(
                 f"NumPy compatibility error with pyGIMLi/RESIPY: {str(e)}\n\n"
-                "This is a known issue with NumPy 2.x and pyGIMLi. Try:\n"
-                "  conda install numpy=1.26.4\n"
-                "or:\n"
-                "  pip install 'numpy<2.0'\n\n"
-                "If the error persists, you may also need to reinstall pygimli:\n"
-                "  conda install -c gimli -c conda-forge pygimli"
+                "NumPy and PyGIMLi's compiled core (pgcore) in this environment "
+                "were built for different NumPy versions. Do not downgrade NumPy: "
+                "make a new environment from the repository's environment.yml, "
+                "which installs NumPy 2 and PyGIMLi from pip, then add ResIPy "
+                "without its dependencies. See "
+                "https://geohang.github.io/PyHydroGeophysX/installation.html"
+                "#conda-environment"
             ) from e
 
         warnings.warn(

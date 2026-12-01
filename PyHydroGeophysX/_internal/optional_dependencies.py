@@ -10,10 +10,15 @@ INSTALL_HINTS: Mapping[str, str] = {
     "segyio": "pip install segyio",
     "pyvista": "pip install pyvista pyvistaqt",
     "pyvistaqt": "pip install pyvista pyvistaqt",
-    "pygimli": "conda install -c gimli pygimli",
+    # pip's PyGIMLi wheels (pgcore) are built for NumPy 2; the gimli conda
+    # channel's Windows build is older and needs NumPy 1.26.
+    "pygimli": 'pip install "pyhydrogeophysx[geophysics]"',
     "simpeg": 'pip install "pyhydrogeophysx[geophysics]"',
     "pymatsolver": 'pip install "pyhydrogeophysx[geophysics]"',
-    "resipy": "pip install resipy",
+    # ResIPy 3.6 declares numpy<2 but runs with NumPy 2 (not with pandas 3);
+    # installed with its dependencies it would downgrade NumPy under PyGIMLi.
+    "resipy": ("pip install resipy==3.6.6 --no-deps, then "
+               'pip install requests psutil chardet "pandas>=2.2,<3"'),
     "qtawesome": 'pip install "pyhydrogeophysx[desktop]"',
     "pyqtgraph": 'pip install "pyhydrogeophysx[desktop]"',
 }

@@ -193,6 +193,37 @@ unfinished environment and make it from there:
    conda activate pyhydrogeophysx
    pip install -e ".[geophysics]"
 
+Once the environment is built, run each later pip install with ``--dry-run``
+first and look at what it would replace. NumPy, PyGIMLi, ``pgcore`` and Torch
+should stay as they are; a command that would change one of them is better
+left out than repaired afterwards.
+
+.. _install-resipy:
+
+ResIPy (more ERT instrument formats)
+------------------------------------
+
+ResIPy reads ERT instrument formats that PyHydroGeophysX does not read on its
+own (Syscal and the Protocol files among them). It is GPL-3.0, so it is not
+installed with the package. ResIPy 3.6 declares ``numpy<2.0.0``. In an
+environment made as above, ``pip install resipy`` therefore replaces NumPy 2
+with NumPy 1.26, below the NumPy 2.4 that PyGIMLi 1.6 asks for, and the ``ert``
+extra settles for the older ResIPy 3.5. ResIPy 3.6 runs with NumPy 2 (the test
+suite reads its formats that way) but not with pandas 3: its readers pass
+``read_csv`` an option pandas 3 removed, and its survey code writes into arrays
+pandas 3 hands out read-only. Install it without its dependencies, with a
+pandas 2:
+
+.. code-block:: bash
+
+   python -m pip install resipy==3.6.6 --no-deps
+   python -m pip install requests psutil chardet "pandas>=2.2,<3"
+   python -c "from resipy import Project; print('ResIPy OK')"
+
+pip then prints an error line saying that resipy requires ``numpy<2.0.0``, and
+``pip check`` repeats it; both are expected. The Studio's ERT page shows
+"ResIPy ready" once it imports.
+
 Core Dependencies
 -----------------
 
@@ -206,13 +237,14 @@ Optional Dependencies
 - PyGIMLi for ERT/SRT forward and inversion
 - ADTLERT for differentiable 2.5D and 3D ERT inversion
 - SimPEG for TDEM/FDEM workflows
-- RESIPY for field ERT data processing
+- ResIPy for more ERT instrument formats (installed as in
+  `ResIPy (more ERT instrument formats)`_)
 - CuPy for GPU acceleration
 - joblib for parallel CPU workflows
 
 .. code-block:: bash
 
-   pip install pygimli simpeg resipy joblib
+   pip install pygimli simpeg joblib
    pip install "cupy-cuda12x[ctk]"
 
 TetGen builds the 3-D meshes from E4D mesh configurations. It is AGPL-licensed, so it is not

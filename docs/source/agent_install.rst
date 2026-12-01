@@ -22,7 +22,10 @@ Copy this prompt
 ----------------
 
 Paste this into Claude Code, Codex or another coding assistant. It matches the
-README installation prompt and covers CPU, optional CUDA and Desktop Studio.
+README installation prompt and covers the conda environment, Desktop Studio,
+ResIPy and the optional CUDA engine. It has the agent dry-run each pip install
+after the environment is built and stop before one would replace NumPy,
+PyGIMLi or Torch.
 
 .. literalinclude:: _static/install-agent-prompt.txt
    :language: text
