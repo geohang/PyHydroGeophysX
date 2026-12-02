@@ -135,15 +135,24 @@ Desktop guide: https://geohang.github.io/PyHydroGeophysX/agents/desktop_studio.h
    pip check repeats it. That is expected, not a failed install.
 
 6. GPU engine ADTLERT, only if I asked for it and have an NVIDIA GPU.
-   Install a CUDA build of Torch first, chosen for my driver from
-   https://pytorch.org/get-started/locally/ (for example cu128), then the extra:
+   Install a CUDA build of Torch first, chosen for my GPU and driver. Read
+   the GPU's compute capability:
+     nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv
+   Torch's cu128 and later builds need compute capability 7.5 or newer
+   (Turing, RTX 20 series onward). Older GPUs (5.0 to 7.0: Maxwell, Pascal,
+   Volta, such as a Quadro P5000) need cu126, which in turn does not cover
+   Blackwell (RTX 50 series). Install that build, then the extra:
      python -m pip install torch --index-url https://download.pytorch.org/whl/cu128
      python -m pip install -e ".[adtlert]"
-     python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
-   The version must carry +cu and the check must print True: a CPU-only
-   Torch installs without complaint and ADTLERT then falls back to the CPU
-   engine. nvidia-smi reports what the driver supports, not an installed
-   toolkit. Never install competing CuPy variants. Then run the three
+     python -c "import torch; print(torch.__version__, torch.cuda.get_device_capability(0), torch.cuda.get_arch_list()); print((torch.ones(4, device='cuda') * 2).sum().item())"
+   with cu126 in the index URL for an older GPU. The version must carry +cu,
+   and the last line must print 8.0 with no warning that the GPU is not
+   compatible: a CPU-only Torch installs without complaint, and a Torch
+   built for other GPUs still reports CUDA as available. To replace a CUDA
+   Torch that is already installed, name the build in full, for example
+   "torch==2.11.0+cu126", or pip keeps the old one. nvidia-smi reports what
+   the driver supports, not an installed toolkit. Never install competing
+   CuPy variants. Then run the three
    isolated checks (runtime, single survey, time-lapse) and let them finish:
      python -m PyHydroGeophysX.inversion.adtlert_diagnostics --report gpu-check.json
    Report each stage's exit code and result, and keep gpu-check.json on a
@@ -208,7 +217,7 @@ while a required check is failing.
 
 These are set up separately:
 
-- **ADTLERT (GPU)** — `pip install "pyhydrogeophysx[adtlert]"` (on Windows, install a CUDA-enabled Torch wheel first). Before using field data, run `python -m PyHydroGeophysX.inversion.adtlert_diagnostics --report gpu-check.json`; see the [GPU setup and checks](https://geohang.github.io/PyHydroGeophysX/installation.html#install-the-optional-adtlert-ert-backend).
+- **ADTLERT (GPU)** — `pip install "pyhydrogeophysx[adtlert]"` (on Windows, install a CUDA-enabled Torch wheel first; GPUs older than Turing, such as Pascal cards, need [its cu126 build](https://geohang.github.io/PyHydroGeophysX/installation.html#adtlert-older-gpus)). Before using field data, run `python -m PyHydroGeophysX.inversion.adtlert_diagnostics --report gpu-check.json`; see the [GPU setup and checks](https://geohang.github.io/PyHydroGeophysX/installation.html#install-the-optional-adtlert-ert-backend).
 - **E4D, R2 and R3t** — external programs, not installed with the package: E4D runs on Linux (on Windows inside WSL 2), R2/R3t natively on Windows and through Wine elsewhere. See [where they run and how to call them](https://geohang.github.io/PyHydroGeophysX/methods/ert.html#ert-e4d).
 - **TetGen** — `pip install tetgen` for 3D meshes from E4D mesh configurations. It is AGPL-licensed, so it is not installed with the package; without it, Gmsh stands in.
 

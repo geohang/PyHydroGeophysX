@@ -1092,10 +1092,54 @@ def _enable_adtlert_float64() -> None:
     os.environ["ADTLERT_ENABLE_FLOAT64"] = "1"
 
 
+#: The installation page's note on the Torch build each GPU generation needs.
+_TORCH_GPU_BUILDS_URL = (
+    "https://geohang.github.io/PyHydroGeophysX/installation.html#adtlert-older-gpus"
+)
+
+
+def _torch_gpu_mismatch(torch) -> str:
+    """Why this Torch build has no code for the current GPU, or "" when it has.
+
+    ``torch.cuda.is_available()`` only says that a GPU and a driver are there.
+    A Torch built for other GPU generations still reports True and then fails
+    at its first kernel ("no kernel image is available for execution on the
+    device"). PyTorch's CUDA 12.8 and later wheels start at compute capability
+    7.5, so a Pascal card such as a Quadro P5000 (6.1) needs the cu126 wheel,
+    and the cu126 wheel stops at 9.0, before Blackwell.
+
+    Compiled code (``sm_XY``) runs on a GPU of the same major version and an
+    equal or later minor one; PTX (``compute_XY``) on any GPU at least as new.
+    """
+    import re
+
+    arches = list(torch.cuda.get_arch_list())
+    if not arches:  # nothing to compare with: leave it to the run
+        return ""
+    index = torch.cuda.current_device()
+    major, minor = torch.cuda.get_device_capability(index)
+    for arch in arches:
+        match = re.fullmatch(r"(sm|compute)_(\d+)[a-z]?", arch)
+        if match is None:
+            continue
+        code_major, code_minor = divmod(int(match.group(2)), 10)
+        if match.group(1) == "sm" and code_major == major and code_minor <= minor:
+            return ""
+        if match.group(1) == "compute" and (code_major, code_minor) <= (major, minor):
+            return ""
+    return (
+        f"Torch {torch.__version__} has no code for the "
+        f"{torch.cuda.get_device_name(index)} (compute capability {major}.{minor}; "
+        f"this build covers {' '.join(arches)}): install the Torch CUDA build "
+        f"for this GPU, see {_TORCH_GPU_BUILDS_URL}"
+    )
+
+
 def _adtlert_unavailable_reason() -> str:
     """Why ADTLERT's GPU path cannot run in this process, or "" when it can.
 
-    It needs Torch on an NVIDIA GPU, NVRTC and cuDSS. ADTLERT compiles its
+    It needs Torch on an NVIDIA GPU, built for that GPU's generation
+    (:func:`_torch_gpu_mismatch`), NVRTC and cuDSS. ADTLERT compiles its
     sensitivity kernel with NVRTC at first use, so an empty kernel is compiled
     here: an installation without a usable NVRTC falls back before an
     inversion starts rather than at its first Jacobian. It also needs this
@@ -1131,6 +1175,9 @@ def _adtlert_unavailable_reason() -> str:
         return f"ADTLERT or Torch could not be loaded ({type(exc).__name__}: {exc})"
     if not torch.cuda.is_available():
         return "Torch sees no CUDA GPU"
+    mismatch = _torch_gpu_mismatch(torch)
+    if mismatch:
+        return mismatch
     try:
         Program('extern "C" __global__ void probe() {}', "c++").compile("ptx")
     except Exception as exc:  # noqa: BLE001

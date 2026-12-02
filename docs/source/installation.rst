@@ -111,7 +111,8 @@ pole-pole) run on ADTLERT on flat and topographic 2D profiles and 3D meshes.
 Measurements with either receiver polarity (positive or negative geometric
 factor) are used as recorded.
 
-On Windows, install the CUDA-enabled Torch wheel before the extra, for example:
+On Windows, install the CUDA-enabled Torch wheel before the extra, for example
+(older GPUs need another build, see :ref:`adtlert-older-gpus`):
 
 .. code-block:: powershell
 
@@ -141,6 +142,40 @@ relative error and an apparent-resistivity placeholder from the available
 timesteps. This reduces their weight; it does not exclude them from fitting.
 Native PyHydro time-lapse keeps each survey's own measurement count and
 ordering.
+
+.. _adtlert-older-gpus:
+
+Which Torch build for your GPU
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Each CUDA build of Torch carries code for a range of GPU generations. On a GPU
+outside that range ``torch.cuda.is_available()`` still prints True, and the
+first CUDA operation fails with "no kernel image is available for execution on
+the device". In PyTorch 2.11, on Windows and Linux:
+
+- ``cu128`` and later builds run on compute capability 7.5 and newer: Turing
+  (RTX 20 series, Quadro RTX, T series) and every later generation.
+- ``cu126`` runs on compute capability 5.0 to 9.0, so it is the build for GPUs
+  older than Turing: Maxwell, Pascal and Volta, such as the GTX 900 and 10
+  series, the Quadro M and P series (a Quadro P5000 is 6.1), Titan V and V100.
+  It does not cover Blackwell (RTX 50 series), which needs ``cu128`` or later.
+
+cuDSS and CUDA 12's NVRTC, which ADTLERT installs, also run on these older
+GPUs. Read the compute capability with ``nvidia-smi``, then check that Torch
+runs a kernel on the GPU; the last line prints ``8.0`` when it does:
+
+.. code-block:: powershell
+
+   nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv
+   python -m pip install torch --index-url https://download.pytorch.org/whl/cu126
+   python -c "import torch; print(torch.__version__, torch.cuda.get_device_capability(0), torch.cuda.get_arch_list()); print((torch.ones(4, device='cuda') * 2).sum().item())"
+
+To replace a CUDA build of Torch that is already installed, give the build in
+full, for example ``"torch==2.11.0+cu126"``: pip counts any 2.11.0 build as
+meeting ``torch==2.11.0`` and would keep the old one. ADTLERT makes the same
+check before a run: with a Torch that has no code for the GPU, the Studio's GPU
+check fails with that reason, and the Python API falls back to the PyHydro ERT
+engine as it does when Torch sees no GPU.
 
 Install from Source
 -------------------
