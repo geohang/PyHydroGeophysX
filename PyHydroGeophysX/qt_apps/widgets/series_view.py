@@ -18,6 +18,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -28,7 +29,8 @@ from PySide6.QtWidgets import (
 
 from PyHydroGeophysX.qt_apps.widgets.mesh_view import MeshResultView
 
-__all__ = ["percent_change", "series_color_limits", "TimeLapseSeriesView"]
+__all__ = ["percent_change", "series_color_limits", "series_coverage", "step_title",
+           "TimeLapseSeriesView"]
 
 
 def percent_change(models: Any, index: int, baseline: int = 0) -> np.ndarray:
@@ -75,6 +77,35 @@ def series_color_limits(models: Any, mode: str = "model",
     return (low, max(high, low * 1.01))
 
 
+def step_title(titles: Sequence[str], index: int, mode: str = "model") -> str:
+    """How step ``index`` is headed: its own title, or its change from the first.
+
+    >>> step_title(["May 1", "June 1"], 1, "change")
+    'June 1 − May 1'
+    """
+    index = int(index)
+    title = str(titles[index]) if index < len(titles) else f"Time step {index + 1}"
+    if str(mode) != "change":
+        return title
+    baseline = str(titles[0]) if titles else "Time step 1"
+    return f"{title} − {baseline}" if index else f"{title} (baseline)"
+
+
+def series_coverage(coverage: Any, shape: Tuple[int, int]) -> Optional[np.ndarray]:
+    """Coverage as ``(cells, times)``, whichever way round it arrived; None if it fits neither."""
+    if coverage is None:
+        return None
+    values = np.asarray(coverage, dtype=float)
+    n_cells, n_times = shape
+    if values.ndim == 1:
+        return values.reshape(-1, 1) if values.size == n_cells else None
+    if values.shape == (n_cells, n_times):
+        return values
+    if values.shape == (n_times, n_cells):
+        return values.T
+    return None
+
+
 class TimeLapseSeriesView(QWidget):
     """Step through a series of models on one mesh, absolute or as change.
 
@@ -82,6 +113,9 @@ class TimeLapseSeriesView(QWidget):
     section view: the model and the change each keep the colour map chosen for
     them, here and on every other page that shows one.
     """
+
+    #: Save all steps as PNG was pressed; the page writes them (series_export).
+    saveImagesRequested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None, *,
                  colormaps: Optional[Dict[str, str]] = None) -> None:
@@ -91,6 +125,7 @@ class TimeLapseSeriesView(QWidget):
         self._coverage: Optional[np.ndarray] = None
         self._titles: List[str] = []
         self._base_titles: List[str] = []   # as set_series gave them, unsuffixed
+        self._title_suffix = ""             # what update_models added to each
         self._kind = "ert"
 
         self._view = MeshResultView(colormaps=colormaps)
@@ -117,6 +152,11 @@ class TimeLapseSeriesView(QWidget):
             "structure both surveys share and leaves what moved.")
         self._mode.currentIndexChanged.connect(self._on_mode_changed)
         bar.addWidget(self._mode)
+        from PyHydroGeophysX.qt_apps.widgets.series_export import SaveStepImagesButton
+
+        self._save_images = SaveStepImagesButton()
+        self._save_images.clicked.connect(self.saveImagesRequested)
+        bar.addWidget(self._save_images)
 
         self._bar_row = QWidget()
         self._bar_row.setLayout(bar)
@@ -139,6 +179,7 @@ class TimeLapseSeriesView(QWidget):
         """
         self._load(mesh, models, coverage, titles, kind)
         self._base_titles = list(self._titles)
+        self._title_suffix = ""
         self._select(0, 0)
 
     def update_models(self, models: Any, title_suffix: str = "") -> None:
@@ -154,6 +195,7 @@ class TimeLapseSeriesView(QWidget):
         index, mode = self.current_index(), self._mode.currentIndex()
         self._load(self._mesh, models, self._coverage,
                    [f"{title}{title_suffix}" for title in self._base_titles], self._kind)
+        self._title_suffix = str(title_suffix or "")
         self._select(index, mode)
 
     def _load(self, mesh: Any, models: Any, coverage: Any,
@@ -191,19 +233,10 @@ class TimeLapseSeriesView(QWidget):
         self._seed_color_range()
         self._show_current()
 
-    def _normalize_coverage(self, coverage: Any, shape: Tuple[int, int]):
+    @staticmethod
+    def _normalize_coverage(coverage: Any, shape: Tuple[int, int]):
         """Coverage as ``(cells, times)``, whichever way round it arrived."""
-        if coverage is None:
-            return None
-        values = np.asarray(coverage, dtype=float)
-        n_cells, n_times = shape
-        if values.ndim == 1:
-            return values.reshape(-1, 1) if values.size == n_cells else None
-        if values.shape == (n_cells, n_times):
-            return values
-        if values.shape == (n_times, n_cells):
-            return values.T
-        return None
+        return series_coverage(coverage, shape)
 
     # -- state a caller may need (map export, snapshots) ---------------------
 
@@ -241,6 +274,21 @@ class TimeLapseSeriesView(QWidget):
         index = min(self.current_index(), self._coverage.shape[1] - 1)
         return self._coverage[:, index]
 
+    @property
+    def save_images_button(self):
+        """The Save all steps as PNG button, for the page to show a running export on."""
+        return self._save_images
+
+    def snapshot(self):
+        """The series on screen, for saving every step as images (series_export)."""
+        from PyHydroGeophysX.qt_apps.widgets.series_export import SeriesSnapshot
+
+        if self._mesh is None or self._models is None:
+            return None
+        return SeriesSnapshot(self._mesh, self._models, list(self._base_titles),
+                              coverage=self._coverage, suffix=self._title_suffix,
+                              kind=self._kind)
+
     # -- display ------------------------------------------------------------
 
     def _step_by(self, delta: int) -> None:
@@ -263,12 +311,10 @@ class TimeLapseSeriesView(QWidget):
         index = self.current_index()
         if index >= self._models.shape[1]:
             return
-        title = self.current_title()
-        if self.current_mode() == "change":
-            baseline = self._titles[0] if self._titles else "the baseline"
-            title = f"{title} − {baseline}" if index else f"{title} (baseline)"
-            kind = "change"
-        else:
-            kind = self._kind
+        # Headed as the ERT page heads it, and as a saved image of it is headed:
+        # a temperature correction is said once, after the change.
+        mode = self.current_mode()
+        title = step_title(self._base_titles, index, mode) + self._title_suffix
+        kind = "change" if mode == "change" else self._kind
         self._view.show_field(self._mesh, self.current_values(), kind=kind,
                               coverage=self.current_coverage(), title=title)

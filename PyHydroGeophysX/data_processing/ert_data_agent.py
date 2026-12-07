@@ -1713,6 +1713,25 @@ def _survey_without_project(fname: str, ftype: str, electrode_file=None):
         return None
 
 
+def _release_frames(exc: BaseException) -> None:
+    """Drop the local variables of the frames ``exc`` and its causes hold.
+
+    A traceback keeps every frame it passes through alive, locals included, so
+    a file a third-party parser opened and never closed stays open for as long
+    as the exception is kept. Clearing the finished frames releases what they
+    held (CPython closes a file object as its last reference goes) while the
+    traceback, still printable, and the message are kept. The frame still
+    running cannot be cleared and is left as it is.
+    """
+    import traceback as _traceback
+
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        _traceback.clear_frames(exc.__traceback__)
+        exc = exc.__cause__ or exc.__context__
+
+
 # ---------------------------
 # Loader
 # ---------------------------
@@ -1912,6 +1931,14 @@ def load_ert_resipy(
         if standalone is None:
             prj.createSurvey(fname=str(data_file_path), ftype=ftype)
     except Exception as e:
+        # Some of ResIPy's parsers open the file without closing it (srvParser,
+        # its E4D reader, among them). The failure kept here holds their frames,
+        # and with them the open file, until it is dropped - long after this
+        # loader has gone on to other readers. On Windows the file then cannot
+        # be deleted, and the staged copy of a time-lapse survey failed its
+        # cleanup with "used by another process", which replaced the reader's
+        # own error. Their locals go now; the traceback and message stay.
+        _release_frames(e)
         # Check for NumPy compatibility issues with pyGIMLi
         if isinstance(e, ValueError) and (
             "Buffer dtype mismatch" in str(e) or "dtype mismatch" in str(e).lower()

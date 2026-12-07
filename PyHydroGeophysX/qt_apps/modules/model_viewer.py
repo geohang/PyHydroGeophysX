@@ -1803,6 +1803,34 @@ class ModelViewerModule(BaseModule):
         if panel is not None:
             panel.show_applied(report)
 
+    def _save_series_images(self, folder: Optional[str] = None) -> Optional[Any]:
+        """Save every step of the series on screen as PNG images.
+
+        The ERT page's Save all steps as PNG, through the same code
+        (widgets.series_export): resistivity and % change, drawn as this
+        section is drawn. Pressed while images are being written, it stops them.
+        """
+        from PyHydroGeophysX.qt_apps.widgets import series_export
+
+        series = getattr(self, "_series", None)
+        if series is None:
+            self.log("Open a saved time-lapse result in the Visualization tab first.", "warn")
+            return None
+        initial = (self._current.run_dir if self._current is not None
+                   else self.state.output_dir) or Path.cwd()
+        return series_export.save_step_images(
+            self, source=series.mesh_view, snapshot=series.snapshot(),
+            current_mode=series.current_mode(), initial=initial, folder=folder,
+            button=series.save_images_button, colormaps=self._colormaps())
+
+    def export_actions(self):
+        """File > Export Results… while a saved series is open: every step as images."""
+        series = getattr(self, "_series", None)
+        if series is not None and series.step_count() > 1:
+            return [("Every time step as PNG (resistivity + % change)…",
+                     lambda: self._save_series_images())]
+        return []
+
     def map_snapshot(self):
         """What "Add to Map" takes from this page: exactly what is on screen.
 
@@ -1868,6 +1896,7 @@ class ModelViewerModule(BaseModule):
             # section reopened here is drawn in the colours chosen there.
             view = TimeLapseSeriesView(colormaps=self._colormaps())
             view.set_series(mesh, model, coverage=coverage, titles=titles)
+            view.saveImagesRequested.connect(lambda: self._save_series_images())
             host = self._with_map_export(view)
             # After the swap, not before: _replace_visual drops the previous
             # page's handles so a stale one cannot be mapped or corrected.
@@ -2021,6 +2050,12 @@ class ModelViewerModule(BaseModule):
                  "desc": "Name the selected run and/or write its notes (current Project only)."},
                 {"name": "save_run", "args": {},
                  "desc": "Add the selected unsaved run to the Project's history."},
+                {"name": "save_step_images", "args": {"folder": "str"},
+                 "desc": ("With a time-lapse result open in Visualization, save every step as "
+                          "PNG images drawn as the section on screen: folder/resistivity/ and "
+                          "folder/percent_change/, one image per step. Runs in the background; "
+                          "get_status's step_images says when it is done. Called again while "
+                          "running, it stops.")},
                 {"name": "use_current_project", "args": {},
                  "desc": "Show the Project that new computations are written to."},
                 {"name": "refresh", "args": {}, "desc": "Re-read the run history from disk."},
@@ -2041,6 +2076,7 @@ class ModelViewerModule(BaseModule):
             "show_artifact": lambda: self._agent_show_artifact(args.get("artifact")),
             "set_label_notes": lambda: self._agent_label_notes(args),
             "save_run": self._agent_save,
+            "save_step_images": lambda: self._agent_save_step_images(args.get("folder")),
             "use_current_project": lambda: (self.use_current_store(), self._agent_status())[1],
             "refresh": lambda: (self.refresh(), self._agent_status())[1],
         }
@@ -2073,7 +2109,33 @@ class ModelViewerModule(BaseModule):
             "artifact": self._artifact.currentText(),
             "tab": self._AGENT_TABS[self._tabs.currentIndex()]
             if 0 <= self._tabs.currentIndex() < len(self._AGENT_TABS) else "",
+            "step_images": self._step_images_status(),
         }
+
+    def _step_images_status(self):
+        from PyHydroGeophysX.qt_apps.widgets.series_export import step_images_status
+
+        return step_images_status(self)
+
+    def _agent_save_step_images(self, folder: Any) -> Dict[str, Any]:
+        running = getattr(self, "_step_images_job", None)
+        if running is not None and running.isRunning():
+            done, total = running.done, running.total
+            running.cancel()
+            return {"status": "ok", "stopped": True, "images": done, "total": total,
+                    "folder": str(running.folder)}
+        series = getattr(self, "_series", None)
+        if series is None or series.step_count() < 2:
+            return {"status": "failed",
+                    "error": "Open a saved time-lapse result in Visualization first."}
+        if not folder:
+            return {"status": "failed", "error": "Provide 'folder' to save the images into."}
+        job = self._save_series_images(str(folder))
+        if job is None:
+            return {"status": "failed",
+                    "error": "The images were not started; the page log says why."}
+        return {"status": "started", "folder": str(job.folder), "images": job.total,
+                "message": "Writing the images; ask for status to see when they are done."}
 
     def _agent_list(self, status=None, search=None, limit=30) -> Dict[str, Any]:
         records = sorted(self._records.values(), key=lambda r: r.created_at or "", reverse=True)

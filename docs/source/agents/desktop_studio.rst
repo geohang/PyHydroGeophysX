@@ -797,6 +797,15 @@ The ERT loader also manages an ordered time series:
    the Resistivity model tab and click **Export time-lapse results...** there
    to save combined and per-step VTK files, ``final_models.npy``, the mesh,
    acquisition times, and the result figure.
+7. To save every time step as an image, click **Save all steps as PNG...**
+   beside the time-step selector and choose a folder. Each step's resistivity
+   section goes into ``resistivity/`` and its change from the first survey into
+   ``percent_change/``, named ``step_001_<survey time>.png`` and so on, drawn as
+   the section on screen (colour range, colour map, mesh lines, coverage cut,
+   zoom) and all at one size, ready for slides or an animation. The button
+   counts the images while they are written and stops them when pressed again;
+   the page stays usable meanwhile. A series reopened in **Saved Results** has
+   the same button.
 
 .. _e4d-meshes:
 

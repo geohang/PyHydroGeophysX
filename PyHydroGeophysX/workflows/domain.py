@@ -15,7 +15,7 @@ import inspect
 import json
 from pathlib import Path
 import tempfile
-from typing import Any, Callable, Dict, Iterator, Mapping, Optional
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional
 
 import numpy as np
 
@@ -42,7 +42,12 @@ def _input_directory(
     where they are.
     """
     if bundle:
-        with tempfile.TemporaryDirectory(prefix="phgx_inputs_") as scratch:
+        # A file a reader left open cannot be deleted on Windows. Left to raise,
+        # that cleanup error would replace whatever the run raised - a survey
+        # its reader refused became "used by another process" - so the folder
+        # is left for the system's temporary-file cleanup instead.
+        with tempfile.TemporaryDirectory(prefix="phgx_inputs_",
+                                         ignore_cleanup_errors=True) as scratch:
             yield str(run_inputs.expand_file_bundle(bundle, scratch))
         return
     if not fallback:
@@ -364,6 +369,47 @@ def run_mesh3d(spec: WorkflowSpec, context: RunContext) -> WorkflowRunResult:
     return _legacy_result(spec, context, result)
 
 
+def _listed_names(bundle: Any, staged: List[str]) -> Dict[str, str]:
+    """``{staged name: name as the user listed it}`` for a time-lapse bundle.
+
+    The surveys are staged as ``step_0000.Data``, ``step_0001.Data`` and so on,
+    which keeps their order and cannot collide; the names they were listed
+    under are in the bundle's ``source_names``, when the run recorded them.
+    Empty for an older run without them, which then reports the staged names.
+    """
+    try:
+        names = list((run_inputs.read_manifest(bundle).get("meta") or {})
+                     .get("source_names") or [])
+    except Exception:  # noqa: BLE001 - the names are for messages only
+        return {}
+    if len(names) != len(staged):
+        return {}
+    return {str(step): str(name) for step, name in zip(staged, names)
+            if str(name) and str(name) != str(step)}
+
+
+def _as_listed(text: str, names: Mapping[str, str]) -> str:
+    """``text`` with each staged survey name replaced by the name it was listed under.
+
+    The whole name first (``step_0000.Data`` -> ``20171105_1418.Data``), then
+    the bare stem a reader may have put another extension on
+    (``step_0000.ohm`` -> ``20171105_1418.ohm``).
+
+    >>> _as_listed("No ERT measurements in 'step_0001.Data'; step_0001.ohm",
+    ...            {"step_0001.Data": "20171106_1417.Data"})
+    "No ERT measurements in '20171106_1417.Data'; 20171106_1417.ohm"
+    """
+    import re
+
+    for staged, listed in names.items():
+        if staged not in text and Path(staged).stem not in text:
+            continue
+        text = text.replace(staged, listed)
+        text = re.sub(rf"\b{re.escape(Path(staged).stem)}\b",
+                      lambda _match, stem=Path(listed).stem: stem, text)
+    return text
+
+
 def run_ert_timelapse(spec: WorkflowSpec, context: RunContext) -> WorkflowRunResult:
     from PyHydroGeophysX.inversion.time_lapse import run_timelapse_ert
 
@@ -371,33 +417,71 @@ def run_ert_timelapse(spec: WorkflowSpec, context: RunContext) -> WorkflowRunRes
     bundle = inputs.get("data_bundle")
     parameters = dict(_materialize(spec.parameters, context))
     with _input_directory(bundle, {}) as scratch:
+        names: Dict[str, str] = {}
         if scratch:
             # Names were written in sequence order, and the order is the whole
             # point of a time-lapse: step n is what step n-1 is compared to.
-            files = [
-                str(Path(scratch) / name)
-                for name in run_inputs.bundle_file_names(bundle)
-            ]
+            staged = run_inputs.bundle_file_names(bundle)
+            files = [str(Path(scratch) / name) for name in staged]
+            names = _listed_names(bundle, staged)
         else:
             files = list(inputs.get("data_files") or [])
-        times = list(inputs.get("measurement_times") or range(len(files)))
-        # The bundle staged the files under generated names, so the acquisition
-        # dates survive only in the labels the caller recorded alongside them.
-        labels = [str(lbl) for lbl in (inputs.get("time_labels") or [])]
-        # Absolute acquisition times, recorded alongside the labels for the same
-        # reason: the bundle renamed the files, so this is the only place they
-        # survive. They are what the run reports intervals from.
-        stamps = [str(value) for value in (inputs.get("timestamps") or [])]
-        result = run_timelapse_ert(
-            files, times, parameters, str(context.output_dir), log=context.progress,
-            time_labels=labels or None,
-            time_unit=str(inputs.get("time_unit") or ""),
-            timestamps=stamps or None,
-            # The electrode positions every survey is placed on, when the run
-            # was given an electrode file rather than each file's own header.
-            electrode_file=inputs.get("electrodes") or None,
-        )
+        try:
+            result = _run_ert_timelapse(context, inputs, parameters, files, names,
+                                        run_timelapse_ert)
+        except Exception as exc:
+            # A survey the reader refused is named as the user listed it, not as
+            # step_0003.Data, which says nothing about which file to look at.
+            if names and exc.args and isinstance(exc.args[0], str):
+                exc.args = (_as_listed(exc.args[0], names),) + tuple(exc.args[1:])
+            raise
     return _legacy_result(spec, context, result)
+
+
+def _run_ert_timelapse(context: RunContext, inputs: Dict[str, Any],
+                       parameters: Dict[str, Any], files: List[str],
+                       names: Mapping[str, str], run_timelapse_ert: Any) -> Dict[str, Any]:
+    """The run itself, every line it logs naming the surveys as they were listed.
+
+    Warnings too: the readers warn about a file they fall back from, and those
+    go to the run's log as they are printed, without passing through ``log``.
+    """
+    import warnings
+
+    def log(message: Any) -> None:
+        context.progress(_as_listed(str(message), names) if names else message)
+
+    shown = warnings.showwarning
+
+    def show(message, category, filename, lineno, file=None, line=None):
+        shown(_as_listed(str(message), names), category, filename, lineno, file, line)
+
+    with warnings.catch_warnings():
+        if names:
+            warnings.showwarning = show
+        return _call_timelapse(context, inputs, parameters, files, log, run_timelapse_ert)
+
+
+def _call_timelapse(context: RunContext, inputs: Dict[str, Any], parameters: Dict[str, Any],
+                    files: List[str], log: Callable[[Any], None],
+                    run_timelapse_ert: Any) -> Dict[str, Any]:
+    times = list(inputs.get("measurement_times") or range(len(files)))
+    # The bundle staged the files under generated names, so the acquisition
+    # dates survive only in the labels the caller recorded alongside them.
+    labels = [str(lbl) for lbl in (inputs.get("time_labels") or [])]
+    # Absolute acquisition times, recorded alongside the labels for the same
+    # reason: the bundle renamed the files, so this is the only place they
+    # survive. They are what the run reports intervals from.
+    stamps = [str(value) for value in (inputs.get("timestamps") or [])]
+    return run_timelapse_ert(
+        files, times, parameters, str(context.output_dir), log=log,
+        time_labels=labels or None,
+        time_unit=str(inputs.get("time_unit") or ""),
+        timestamps=stamps or None,
+        # The electrode positions every survey is placed on, when the run
+        # was given an electrode file rather than each file's own header.
+        electrode_file=inputs.get("electrodes") or None,
+    )
 
 
 def run_ert3d_forward(spec: WorkflowSpec, context: RunContext) -> WorkflowRunResult:

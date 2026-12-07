@@ -154,6 +154,7 @@ class MeshResultView(QWidget):
         self._version = 0
         self._derived: dict = {}
         self._drawn = None        # what the figure on screen was drawn from
+        self._fixed_view = None   # (xlim, ylim) every drawing keeps, for a copy of a zoom
 
         # The controls wrap onto a second line in a narrow panel rather than
         # holding the page - and the window - at their combined width (see
@@ -423,6 +424,66 @@ class MeshResultView(QWidget):
         if threshold is not None:
             self._cov_threshold.setValue(float(threshold))
         self._mask_low.setChecked(threshold is not None)
+
+    @property
+    def figure(self):
+        """The matplotlib figure the section is drawn on."""
+        return self._fig
+
+    def display_settings(self, mesh=None) -> dict:
+        """How the section is drawn now, for another view that must draw it alike.
+
+        Everything a reader sets on the view: mesh lines, smoothing, the
+        coverage cut and the clean cut, the colour limits and whether they are
+        locked, the figure's size, and the zoom. The zoom is included only
+        when ``mesh`` is the mesh on screen (or None): limits taken from one
+        mesh would crop another.
+        """
+        view = None
+        if self._drawn is not None and self._fig.axes and (mesh is None or mesh is self._mesh):
+            ax = self._fig.axes[0]
+            view = (tuple(ax.get_xlim()), tuple(ax.get_ylim()))
+        return {
+            "show_mesh": self._show_mesh.isChecked(),
+            "smooth": int(self._smooth.currentData() or 0),
+            "levels": int(self._levels.value()),
+            "hide_below": self.hide_below(),
+            "clean_cut": self._clean_cut.isChecked(),
+            "lock": self._lock_range.isChecked(),
+            "limits": (float(self._cmin.value()), float(self._cmax.value())),
+            "size": tuple(float(v) for v in self._fig.get_size_inches()),
+            "view": view,
+        }
+
+    def apply_display_settings(self, settings: dict) -> None:
+        """Draw as ``settings`` (from :meth:`display_settings`) say; missing keys stay.
+
+        The sensitivity view is turned off: a copy is made to draw the model.
+        A ``view`` holds every later drawing at those limits, as a zoom would.
+        """
+        settings = dict(settings or {})
+        self._show_cov.setChecked(False)
+        if "show_mesh" in settings:
+            self._show_mesh.setChecked(bool(settings["show_mesh"]))
+        if "smooth" in settings:
+            index = self._smooth.findData(int(settings["smooth"]))
+            if index >= 0:
+                self._smooth.setCurrentIndex(index)
+        if "levels" in settings:
+            self._levels.setValue(int(settings["levels"]))
+        if "hide_below" in settings:
+            self.set_hide_below(settings["hide_below"])
+        if "clean_cut" in settings:
+            self._clean_cut.setChecked(bool(settings["clean_cut"]))
+        if "limits" in settings and settings["limits"] is not None:
+            lo, hi = settings["limits"]
+            if float(hi) > float(lo):
+                self._set_limit_boxes(float(lo), float(hi))
+        if "lock" in settings:
+            self._lock_range.setChecked(bool(settings["lock"]))
+        if "view" in settings:
+            self._fixed_view = settings["view"]
+        self._redraw()
 
     def set_color_range(self, vmin: float, vmax: float, lock: bool = True) -> None:
         """Fix the colour limits — e.g. to the range over every time step.
@@ -819,6 +880,9 @@ class MeshResultView(QWidget):
             mode, reference = self._cached(
                 "vertical axis", lambda m=source_mesh: vertical_axis(mesh=m))
             set_section_axes(ax, vertical=mode, depth_reference=reference)
+            if self._fixed_view is not None:
+                ax.set_xlim(*self._fixed_view[0])
+                ax.set_ylim(*self._fixed_view[1])
             if self._title:
                 ax.set_title(self._title)
             self._drawn = {"shape": shape, "frame": frame, "mesh": mesh,

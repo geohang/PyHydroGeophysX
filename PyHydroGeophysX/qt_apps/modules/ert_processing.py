@@ -74,6 +74,8 @@ from PyHydroGeophysX.qt_apps.widgets.mesh_view import MeshResultView
 from PyHydroGeophysX.qt_apps.widgets.quality_view import InversionQualityView
 from PyHydroGeophysX.qt_apps.widgets.reciprocal_view import ReciprocalErrorView
 from PyHydroGeophysX.qt_apps.widgets.run_controls import progress_with_stop
+from PyHydroGeophysX.qt_apps.widgets import series_export
+from PyHydroGeophysX.qt_apps.widgets.series_view import step_title
 from PyHydroGeophysX.qt_apps.workers import (
     ProcessProbeWorker,
     ProcessWorkflowWorker,
@@ -455,6 +457,11 @@ class ERTProcessingModule(BaseModule):
             "centred on zero.")
         self._tl_view_mode.currentIndexChanged.connect(self._on_tl_view_mode_changed)
         step_bar.addWidget(self._tl_view_mode)
+        # Every step as an image, beside the selector that steps through them:
+        # saving them one by one from the plot toolbar is hours for a long series.
+        self._tl_images_btn = series_export.SaveStepImagesButton()
+        self._tl_images_btn.clicked.connect(lambda: self._save_tl_images())
+        step_bar.addWidget(self._tl_images_btn)
         self._tl_step_row.setVisible(False)
         model_layout.addWidget(self._tl_step_row)
         # When the auto-λ search settles on a different λ than the one typed, both
@@ -5839,7 +5846,12 @@ class ERTProcessingModule(BaseModule):
                     "measurement_times": [
                         float(times[index]) if times is not None else float(index)
                         for index in range(len(files))
-                    ]
+                    ],
+                    # The files as the user listed them, step by step: the run
+                    # reads them under the staged names above and reports them
+                    # under these (workflows.domain.run_ert_timelapse).
+                    **({"source_names": [Path(source).name for source in sources]}
+                       if len(sources) == len(files) else {}),
                 },
             )
             if qc is not None:
@@ -6221,21 +6233,42 @@ class ERTProcessingModule(BaseModule):
             cov_all = np.asarray(self._tl_coverage, dtype=float)
             if cov_all.ndim == 2 and idx < cov_all.shape[0] and cov_all.shape[1] == models.shape[0]:
                 cov = cov_all[idx]  # raw log-coverage, matching ERTManager.coverage()
-        title = self._tl_step_titles[idx] if idx < len(self._tl_step_titles) else f"Time step {idx + 1}"
-        if self._tl_view_mode.currentData() == "change":
-            baseline = (self._tl_step_titles[0] if self._tl_step_titles
-                        else "Time step 1")
+        mode = str(self._tl_view_mode.currentData() or "model")
+        if mode == "change":
             values, kind = self._percent_change(models, idx), "change"
-            title = f"{title} − {baseline}" if idx else f"{title} (baseline)"
         else:
             values, kind = models[:, idx], "ert"
-        # A corrected section looks exactly like an uncorrected one, so its
-        # title says which it is.
-        title += temperature_panel.title_suffix(self._tl_correction)
+        # Headed as a saved image of it is (series_view.step_title); a corrected
+        # section looks exactly like an uncorrected one, so its title says which.
+        title = (step_title(self._tl_step_titles, idx, mode)
+                 + temperature_panel.title_suffix(self._tl_correction))
         volumes = self._tl_volume_paths()
         if idx < len(volumes):
             self._model_3d_path = volumes[idx]
         self._model_view.show_field(self._tl_mesh, values, kind=kind, coverage=cov, title=title)
+
+    def _tl_snapshot(self) -> Optional["series_export.SeriesSnapshot"]:
+        """The series on screen - corrected or not - for saving every step as images."""
+        if self._tl_models is None or self._tl_mesh is None:
+            return None
+        return series_export.SeriesSnapshot(
+            self._tl_mesh, self._tl_models, list(self._tl_step_titles),
+            coverage=self._tl_coverage,
+            suffix=temperature_panel.title_suffix(self._tl_correction))
+
+    def _save_tl_images(self, folder: Optional[str] = None) -> Optional[Any]:
+        """Save every time step's resistivity and % change sections as PNG images.
+
+        The same code Saved Results runs (widgets.series_export), drawing each
+        image as this page's section is drawn. Pressed while images are being
+        written, it stops them.
+        """
+        return series_export.save_step_images(
+            self, source=self._model_view, snapshot=self._tl_snapshot(),
+            current_mode=str(self._tl_view_mode.currentData() or "model"),
+            initial=self._tl_out or self.state.output_dir or Path.cwd(),
+            folder=folder, button=self._tl_images_btn,
+            colormaps=cmaps.colormap_settings(self.state))
 
     def _on_tl_failed(self, message: str, backend: bool) -> None:
         if self._engine.currentData() == "adtlert":
@@ -6900,6 +6933,11 @@ class ERTProcessingModule(BaseModule):
                 "Time-lapse results (CSV + npy + mesh + VTK + figures)",
                 self._export_tl_results,
             ))
+            if self._tl_models is not None:
+                actions.append((
+                    "Every time step as PNG (resistivity + % change)…",
+                    lambda: self._save_tl_images(),
+                ))
         if self._x:
             actions.append(("Electrode positions (CSV)", self._export_electrodes))
             actions.append(("Survey geometry (JSON)", self._export_geometry))
@@ -7172,6 +7210,11 @@ class ERTProcessingModule(BaseModule):
                 {"name": "export_timelapse", "args": {"folder": "str"},
                  "desc": ("Export the last time-lapse result to a folder: combined VTK, per-step VTKs, "
                           "final_models.npy, mesh (.bms), times CSV, and the figure.")},
+                {"name": "save_step_images", "args": {"folder": "str"},
+                 "desc": ("Save every time step of the time-lapse result as PNG images, drawn as "
+                          "the section on screen: folder/resistivity/ and folder/percent_change/, "
+                          "one image per step. Runs in the background; get_status's "
+                          "step_images says when it is done. Called again while running, it stops.")},
                 {"name": "get_status", "args": {},
                  "desc": ("Report inversion_status, inversion_running, has_model, and result_summary "
                           "(fit metrics, model range, source and output paths), plus data/settings. "
@@ -7205,6 +7248,7 @@ class ERTProcessingModule(BaseModule):
             "preview_timelapse_file": lambda: self._agent_preview_timelapse(args.get("index")),
             "run_timelapse": lambda: self._agent_run_timelapse(),
             "export_timelapse": lambda: self._agent_export_timelapse(args.get("folder")),
+            "save_step_images": lambda: self._agent_save_step_images(args.get("folder")),
             "get_status": lambda: self._agent_status(),
         }
         handler = handlers.get(action)
@@ -7226,6 +7270,7 @@ class ERTProcessingModule(BaseModule):
             "data_file": str(self._data_path or ""),
             "reciprocal_file": str(self._data_partner or ""),
             "timelapse_files": len(self._tl_files),
+            "step_images": series_export.step_images_status(self),
             # Electrodes covering an area: drawn in plan, inverted in 3-D.
             "survey_3d": self._survey_3d,
             **self._agent_pairing(),
@@ -7856,6 +7901,24 @@ class ERTProcessingModule(BaseModule):
         return {"status": "ok", "folder": dest, "files": len(self._tl_result_files()),
                 "vtk_combined": (self._tl_result or {}).get("vtk_combined", ""),
                 "vtk_steps": len((self._tl_result or {}).get("vtk_step_paths") or [])}
+
+    def _agent_save_step_images(self, folder: Any) -> Dict[str, Any]:
+        running = getattr(self, "_step_images_job", None)
+        if running is not None and running.isRunning():
+            done, total = running.done, running.total
+            running.cancel()
+            return {"status": "ok", "stopped": True, "images": done, "total": total,
+                    "folder": str(running.folder)}
+        if self._tl_models is None or self._tl_mesh is None:
+            return {"status": "failed", "error": "Run the time-lapse inversion first."}
+        if not folder:
+            return {"status": "failed", "error": "Provide 'folder' to save the images into."}
+        job = self._save_tl_images(str(folder))
+        if job is None:
+            return {"status": "failed",
+                    "error": "The images were not started; the page log says why."}
+        return {"status": "started", "folder": str(job.folder), "images": job.total,
+                "message": "Writing the images; ask for status to see when they are done."}
 
 
 # Redirects names that 0.3.0 scripts imported from this page to where they live.

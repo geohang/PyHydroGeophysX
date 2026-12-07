@@ -575,7 +575,10 @@ def _via_instrument(path: str, instrument: str, electrode_file: Optional[str],
         log(f"ert_data_agent unavailable ({exc}).")
         return None
     try:
-        with tempfile.TemporaryDirectory(prefix="phgx_resipy_") as proj:
+        # A file ResIPy left open in its project folder must not turn a survey
+        # read into a failure, or a refusal into an error about the folder.
+        with tempfile.TemporaryDirectory(prefix="phgx_resipy_",
+                                         ignore_cleanup_errors=True) as proj:
             std = load_ert_resipy(project_dir=proj, data_file=str(path), instrument=instrument,
                                   spacing=spacing, electrode_file=electrode_file)
             return standard_to_pg(std, three_d)

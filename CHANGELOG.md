@@ -18,6 +18,7 @@ Before 1.0, minor releases may change the API.
 - **Assistants:** skills in the open Agent Skills format; Studio actions that set water-content layers and rock-physics values.
 - **Examples and website:** `Ex_GPR_workflow`, and videos of AQUAH on field data.
 - **Studio section view:** **Open in window** moves a section and its controls into a window of its own, to enlarge it, put it on another screen or keep it in sight on another page; **Back to page**, or closing the window, puts it back.
+- **Time-lapse images:** **Save all steps as PNG…**, beside the time-step selector on the ERT page and in Saved Results, writes every step's resistivity section and its % change from the baseline as PNG images, drawn as the section on screen and at one size (420 steps, 840 images, about 2.7 min on a 64-electrode line, with the page usable meanwhile); also in **File > Export Results…** and as the assistant action `save_step_images`.
 
 ### Changed
 
@@ -46,6 +47,7 @@ Before 1.0, minor releases may change the API.
 
 ### Fixed
 
+- **Time-lapse surveys read in the wrong format (Windows):** the run now reports the reader's own error ("It looks like a DAS-1 file. Pick the matching instrument/format") instead of "used by another process". ResIPy's E4D reader leaves the file open when it fails; the loader now releases it at once, and a temporary folder that cannot be emptied no longer replaces the run's error. The run's errors, warnings and log name each survey as it was listed (`20171105_1418.Data`) rather than as staged for the run (`step_0000.Data`).
 - **ADTLERT with conda's MKL (Windows):** a run no longer aborts with "OMP: Error #15" (exit code 3) at its first large matrix product, and Torch no longer fails to import when NumPy ran first. MKL from conda channels threads with an OpenMP runtime of its own (LLVM's on conda-forge) and Torch brings Intel's; importing the package now sets `MKL_THREADING_LAYER=TBB` where MKL's TBB layer loads (a value already set is kept). A process with a second runtime is told why before Torch loads (beside Intel's, a short separate process tells whether the two abort); an ADTLERT fallback names its reason; the Studio's GPU check starts the CPU thread pools, as a run does; the test suite loads the package before NumPy.
 - **`environment.yml`:** PyGIMLi comes from pip (NumPy 2, Python 3.12) instead of the gimli channel, whose Windows build (pgcore 1.5.0) is compiled for NumPy 1.26. pip replaced NumPy while the environment was created, and again on any later install of the `geophysics` or `adtlert` extras, and PyGIMLi then stopped with "A module that was compiled using NumPy 1.x cannot be run in NumPy 2". Macs without a pgcore wheel install PyGIMLi from the gimli channel ([installation](https://geohang.github.io/PyHydroGeophysX/installation.html#conda-environment)).
 - **Decimal-comma tables under NumPy 1.x:** a semicolon- or tab-separated table with values such as `617.700,5` loads again; NumPy 1.x hands the number reader bytes, not text.
