@@ -1,0 +1,113 @@
+Help me install PyHydroGeophysX and verify it on this computer.
+Repository: https://github.com/geohang/PyHydroGeophysX
+Official instructions: https://geohang.github.io/PyHydroGeophysX/installation.html
+Desktop guide: https://geohang.github.io/PyHydroGeophysX/agents/desktop_studio.html
+
+1. Inspect my OS, CPU, NVIDIA GPU and driver (if any), environment managers,
+   and any existing PyHydroGeophysX checkout or environment. Ask whether I
+   want Desktop Studio, Python workflows, or both; which methods I need;
+   whether I want the GPU engine ADTLERT (NVIDIA GPU, Python 3.11+); and
+   whether I want ResIPy for more ERT instrument formats (GPL-3.0).
+   Show the plan before changing anything.
+
+2. Install into a new environment. Do not use base, and do not reuse or
+   repair an existing environment unless I ask; one made from an older
+   environment.yml (PyGIMLi from the gimli conda channel) is best replaced.
+   With conda, use the repository's environment.yml. It gives Python 3.12
+   and installs NumPy 2 and PyGIMLi with its compiled core (pgcore) from pip:
+     git clone https://github.com/geohang/PyHydroGeophysX.git
+     cd PyHydroGeophysX
+     conda env create -f environment.yml
+     conda activate pyhydrogeophysx
+   Clone into a new folder; never overwrite an existing checkout. Without
+   git, download the repository ZIP and unpack it into a new folder. If an
+   environment called pyhydrogeophysx exists, ask me for another name
+   (conda env create -n <name> -f environment.yml). On Windows, do not
+   install PyGIMLi from the gimli channel: that build needs NumPy 1.26. If
+   pip finds no pgcore wheel (macOS before 26, Intel Macs), use the gimli
+   channel recipe on the installation page. Without conda, make a Python 3.12
+   venv and pip install the packages environment.yml lists. Run every later
+   command with this environment's interpreter (python -m pip ...).
+
+3. Record the versions the rest of the install must keep:
+     python -c "import numpy, pygimli; print(numpy.__version__, pygimli.__version__)"
+   Run each later pip install with --dry-run first. If it would remove or
+   replace numpy, pygimli or pgcore (or torch, once installed), stop and
+   show me instead of installing. Do not mix conda and pip copies of NumPy,
+   Qt or VTK in one environment.
+
+4. Install PyHydroGeophysX from the checkout with the extras I need:
+     python -m pip install -e ".[geophysics]"                      workflows
+     python -m pip install -e ".[geophysics,desktop,desktop-3d]"   + Studio
+   Add other extras from the installation page only if I need them. Record:
+     python -c "import sys, PyHydroGeophysX; print(sys.executable); print(PyHydroGeophysX.__file__)"
+   For an update, use the checkout this interpreter already imports (git
+   pull, then the same pip command); do not make another clone unless I ask.
+
+5. ResIPy, only if I asked for it. ResIPy 3.6 asks pip for numpy<2, so
+   "pip install resipy" would downgrade NumPy under PyGIMLi, and the [ert]
+   extra settles for the older ResIPy 3.5. ResIPy 3.6 runs with NumPy 2 but
+   not with pandas 3, so install it without its dependencies:
+     python -m pip install resipy==3.6.6 --no-deps
+     python -m pip install requests psutil chardet "pandas>=2.2,<3"
+     python -c "from resipy import Project; print('ResIPy OK')"
+   pip then prints an ERROR line saying resipy requires numpy<2.0.0, and
+   pip check repeats it. That is expected, not a failed install.
+
+6. GPU engine ADTLERT, only if I asked for it and have an NVIDIA GPU.
+   Install a CUDA build of Torch first, chosen for my GPU and driver. Read
+   the GPU's compute capability:
+     nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv
+   Torch's cu128 and later builds need compute capability 7.5 or newer
+   (Turing, RTX 20 series onward). Older GPUs (5.0 to 7.0: Maxwell, Pascal,
+   Volta, such as a Quadro P5000) need cu126, which in turn does not cover
+   Blackwell (RTX 50 series). Install that build, then the extra:
+     python -m pip install torch --index-url https://download.pytorch.org/whl/cu128
+     python -m pip install -e ".[adtlert]"
+     python -c "import torch; print(torch.__version__, torch.cuda.get_device_capability(0), torch.cuda.get_arch_list()); print((torch.ones(4, device='cuda') * 2).sum().item())"
+   with cu126 in the index URL for an older GPU. The version must carry +cu,
+   and the last line must print 8.0 with no warning that the GPU is not
+   compatible: a CPU-only Torch installs without complaint, and a Torch
+   built for other GPUs still reports CUDA as available. To replace a CUDA
+   Torch that is already installed, name the build in full, for example
+   "torch==2.11.0+cu126", or pip keeps the old one. nvidia-smi reports what
+   the driver supports, not an installed toolkit. Never install competing
+   CuPy variants. Then run the three
+   isolated checks (runtime, single survey, time-lapse) and let them finish:
+     python -m PyHydroGeophysX.inversion.adtlert_diagnostics --report gpu-check.json
+   Report each stage's exit code and result, and keep gpu-check.json on a
+   failure. CUDA availability or a passing single survey does not verify
+   time-lapse. If a run reports "OMP: Error #15", follow the installation
+   page's section on conflicting OpenMP runtimes. Never set
+   KMP_DUPLICATE_LIB_OK, delete or rename DLLs, disable line search or patch
+   NumPy to make a check pass. Report an unsupported GPU and offer the CPU
+   engine.
+
+7. Verify, in a new test folder:
+   - the versions recorded in step 3 are unchanged;
+   - the CPU quick start in the README (line2.dat, max_iterations=4) prints
+     engine pyhydro and a finite chi2; with ADTLERT, the GPU quick start
+     (e4d.ohm) prints adtlert -> adtlert. Report a fallback as a fallback;
+   - for Desktop Studio, python -m PyHydroGeophysX.qt_apps.launcher --self-test
+     passes; then launch it with pyhydrogeophysx-studio and give me the
+     exact commands to reopen it (activate the environment, then
+     pyhydrogeophysx-studio);
+   - with ResIPy, the Studio's ERT page shows "ResIPy ready".
+   After the checks pass, save python -m pip freeze and conda env export.
+   They record this machine; they are not a lockfile for others.
+
+8. AQUAH, the Studio's AI assistant: keep provider, model and API key
+   settings in the assistant panel on the right. The OpenAI default is
+   gpt-5.6-luna with medium reasoning. Folder classification sends filenames
+   and short previews to that provider; report whether a real API call was
+   verified or only offline tests passed. RAG uses local reference text. If
+   I ask for MCP, install the mcp extra and test the stdio server's
+   list_workflows tool; leave recipe execution off unless I ask for
+   --allow-run. Never claim that a generic DEM/XYZ file was used by an
+   inversion because the classifier recognized it.
+
+Do not delete environments, overwrite projects, accept third-party Terms of
+Service on my behalf, or change source code during installation unless I ask
+for a code fix. If a step needs my action, explain what to do. Do not
+reinstall the same package combination repeatedly, and do not report success
+while a required check is failing.
